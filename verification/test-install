@@ -37,6 +37,8 @@ holds "compose: no copied tool" ! -e app/kb
 holds "compose: a git repository" -d app/.git
 holds "compose: skills are a copy" ! -L app/.agents/skills
 holds "compose: a skill is there" -f app/.agents/skills/slice-delegation/SKILL.md
+holds "compose: a skill is a copy" ! -L app/.agents/skills/slice-delegation
+holds "compose: no skill of the web frontend" ! -e app/.agents/skills/compose-html-ssr
 holds "compose: CLAUDE.md links to AGENTS.md" "$(readlink app/CLAUDE.md)" = AGENTS.md
 holds "compose: no web script" ! -e app/scripts/bundle
 has "compose: AGENTS.md names the application" app/AGENTS.md '# conduit'
@@ -58,14 +60,16 @@ has "again: AGENTS.md keeps the application's edit" app/AGENTS.md 'mine'
 has "again: project.yaml keeps its modules" app/project.yaml '  - api'
 
 # --- the web frontend, linked
-check "web: installs" 0 'linked     .agents/skills' "$root/bin/tack" init "$work/site" tally --web --link
+check "web: installs" 0 'linked in .agents/skills' "$root/bin/tack" init "$work/site" tally --web --link
 for tool in scripts/bundle scripts/browser; do
   holds "web: $tool is executable" -x "site/$tool"
 done
 holds "web: no desktop driver" ! -e site/scripts/ui
 holds "web: no device driver" ! -e site/scripts/device
 holds "web: no MCP configuration" ! -e site/.mcp.json
-holds "web: skills link to the harness" "$(readlink site/.agents/skills)" = "$root/skills"
+holds "web: a skill links to tack" "$(readlink site/.agents/skills/compose-html-ssr)" = "$root/skills/compose-html-ssr"
+holds "web: no skill of the Compose app" ! -e site/.agents/skills/compose-navigation
+holds "web: Claude sees the same skills" "$(readlink site/.claude/skills)" = ../.agents/skills
 holds "web: roles link to the harness" "$(readlink site/.claude/agents)" = "$root/agents/claude"
 holds "web: the Compose template" -f site/compose-html.module-template.yaml
 holds "web: the browser helper" -f site/browser-checks/browser.mjs
@@ -93,5 +97,19 @@ chmod +x site/scripts/stack.d/greet
 check "stack: runs the application's command" 0 'greeted ada on port 9090 in site' env PORT=9090 TACK_ROOT="$work/site" "$root/bin/tack" stack greet ada
 check "stack: lists the application's commands" 2 'application commands: greet' env TACK_ROOT="$work/site" "$root/bin/tack" stack
 check "stack: an unknown command is usage" 2 'tack stack up' env TACK_ROOT="$work/site" "$root/bin/tack" stack nothing
+
+# --- tack skills: the selection of tack.toml
+skills() { (cd "$work/site" && TACK_ROOT="$work/site" "$root/bin/tack" skills "$@"); }
+mkdir -p site/.agents/skills/own && echo mine > site/.agents/skills/own/SKILL.md
+sed -i.bak 's/^skills = .*/skills = ["testballoon", "spine-routes"]/' site/tack.toml
+check "skills: a pack and a single skill" 0 'skills: 2 linked' skills sync
+holds "skills: the single skill is linked" -L site/.agents/skills/spine-routes
+holds "skills: a deselected skill is removed" ! -e site/.agents/skills/compose-html-ssr
+holds "skills: the project's own skill is kept" -f site/.agents/skills/own/SKILL.md
+check "skills: the listing marks the selection" 0 '* spine-routes' skills
+check "skills: copies on request" 0 'skills: 2 copied' skills sync --copy
+holds "skills: a copy is no link" ! -L site/.agents/skills/spine-routes
+sed -i.bak 's/^skills = .*/skills = ["own"]/' site/tack.toml
+check "skills: an unknown name" 2 'neither a pack nor a skill' skills sync
 
 echo "install: $cases cases passed"

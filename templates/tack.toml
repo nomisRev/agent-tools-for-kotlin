@@ -1,5 +1,13 @@
 # What tack needs to know about this application (see `tack stack --help`).
 
+# Packs or single skills (`tack skills` lists them); `tack skills sync` after changing this.
+<!--compose-->
+skills = ["testballoon", "arrow", "api", "toolchain", "server", "spine", "exposed-postgres", "compose-app", "workflow"]
+<!--/compose-->
+<!--web-->
+skills = ["testballoon", "arrow", "api", "toolchain", "server", "exposed-postgres", "compose-html", "workflow"]
+<!--/web-->
+
 [stack]
 services = "compose.yaml"
 

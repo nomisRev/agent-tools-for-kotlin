@@ -21,9 +21,10 @@ never copy the tools.
 
 ```
 bin/tack                 finds the project (project.yaml, settings.gradle(.kts), else git) and runs a verb
-libexec/<verb>           build, test, fmt, dep, ij, stack, ui, device, workflow, workflow-metrics, init
+libexec/<verb>           build, test, fmt, dep, ij, stack, ui, device, skills, workflow, workflow-metrics, init
 libexec/ktfmt.version    the formatter every project uses, with its checksum beside it
-skills/                  linked or copied into a project's .agents/skills
+skills/                  the skills, and packs.toml: which belong together
+libexec/skills           links or copies what a project's tack.toml selects into its .agents/skills
 agents/claude, codex     the implementer and reviewer roles
 templates/               what `tack init` writes once
 verification/            tool tests, skill checks and the probe module that compiles skill assets
@@ -42,7 +43,7 @@ verification/test-stack              tack stack
 verification/test-formatter          tack fmt
 verification/test-workflow           tack workflow
 verification/test-workflow-metrics   tack workflow-metrics
-verification/test-install            tack init
+verification/test-install            tack init, tack skills
 cd verification && tack test probe   the copyable assets against PostgreSQL (needs Docker)
 verification/record-evidence         all of the above, then fingerprints in evidence.json
 ```

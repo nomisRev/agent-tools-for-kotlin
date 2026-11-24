@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""The skills a project selected, linked or copied into its .agents/skills.
+
+  tack skills                 the packs and their skills; what this project selected is marked
+  tack skills sync [--copy]   make .agents/skills hold exactly the selected skills: links into tack,
+                              or copies with --copy (for a machine or a CI run without this checkout)
+
+The project selects in tack.toml, by pack or by single skill:
+
+  skills = ["testballoon", "server", "spine-routes"]
+
+A directory in .agents/skills that tack did not put there is the project's own skill and is kept.
+"""
+
+import os
+from pathlib import Path
+import shutil
+import sys
+import tomllib
+
+HOME = Path(os.environ.get("TACK_HOME", Path(__file__).resolve().parent.parent))
+ROOT = Path(os.environ.get("TACK_ROOT") or os.getcwd())
+SOURCE = HOME / "skills"
+TARGET = ROOT / ".agents/skills"
+MANAGED = TARGET / ".tack"   # the names tack put there, one per line
+
+
+def fail(message):
+    print(f"tack skills: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def packs():
+    with (SOURCE / "packs.toml").open("rb") as source:
+        return tomllib.load(source)
+
+
+def selection(known):
+    file = ROOT / "tack.toml"
+    try:
+        with file.open("rb") as source:
+            entries = tomllib.load(source).get("skills")
+    except OSError:
+        entries = None
+    except tomllib.TOMLDecodeError as error:
+        fail(f"tack.toml: {error}")
+    if entries is None:
+        return None
+    every = {skill for skills in known.values() for skill in skills}
+    chosen = []
+    for entry in entries:
+        if entry in known:
+            chosen += known[entry]
+        elif entry in every:
+            chosen.append(entry)
+        else:
+            fail(f"tack.toml: skills names \"{entry}\", which is neither a pack nor a skill (see `tack skills`)")
+    return list(dict.fromkeys(chosen))
+
+
+def listing(known, chosen):
+    for pack, skills in known.items():
+        picked = [skill for skill in skills if chosen and skill in chosen]
+        mark = "all" if len(picked) == len(skills) else f"{len(picked)} of {len(skills)}" if picked else "-"
+        print(f"{pack} ({mark})")
+        for skill in skills:
+            print(f"  {'*' if skill in picked else ' '} {skill}")
+    if chosen is None:
+        print("no `skills` in tack.toml: nothing is selected")
+
+
+def sync(chosen, copy):
+    if chosen is None:
+        fail("tack.toml has no `skills = [...]`")
+    if TARGET.is_symlink():
+        TARGET.unlink()   # one link to every skill, from before a project selected its own
+    TARGET.mkdir(parents=True, exist_ok=True)
+    before = set(MANAGED.read_text().split()) if MANAGED.is_file() else set()
+    for name in sorted(before | set(chosen)):
+        place = TARGET / name
+        if name not in before and (place.exists() or place.is_symlink()) and not place.is_symlink():
+            fail(f"{place.relative_to(ROOT)} exists and is not tack's; move it or drop \"{name}\" from tack.toml")
+        if place.is_symlink() or place.is_file():
+            place.unlink()
+        elif place.is_dir():
+            shutil.rmtree(place)
+        if name not in chosen:
+            print(f"removed    {name}")
+            continue
+        if copy:
+            shutil.copytree(SOURCE / name, place, symlinks=True)
+        else:
+            place.symlink_to(SOURCE / name)
+        if name not in before:
+            print(f"{'copied' if copy else 'linked'}     {name}")
+    MANAGED.write_text("".join(f"{name}\n" for name in sorted(chosen)))
+    claude = ROOT / ".claude/skills"
+    if not claude.exists() and not claude.is_symlink():
+        claude.parent.mkdir(exist_ok=True)
+        claude.symlink_to("../.agents/skills")
+    print(f"skills: {len(chosen)} {'copied' if copy else 'linked'} in .agents/skills")
+
+
+def main(args):
+    known = packs()
+    chosen = selection(known)
+    if not args:
+        listing(known, chosen)
+    elif args[0] == "sync" and args[1:] in ([], ["--copy"]):
+        sync(chosen, copy=bool(args[1:]))
+    else:
+        print(__doc__.strip())
+        sys.exit(0 if args[0] in ("-h", "--help") else 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

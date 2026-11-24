@@ -10,6 +10,7 @@
 #   tack stack up|down|status|log|restart          the services a running-app check needs
 #   tack ui ... | tack device ...                  drive the desktop app | the Android app
 #   tack workflow ... | tack workflow-metrics ...  the session checkpoint | measurements
+#   tack skills [sync]                             the skills this project selected
 #   tack init <directory> <name> [--web]           lay the agent files into a project
 #   tack root                                      the project these commands act on
 #
@@ -27,7 +28,7 @@ done
 TACK_HOME=$(cd "$(dirname "$self")/.." && pwd) || exit 2
 export TACK_HOME
 
-usage() { sed -n '2,19p' "$self" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,20p' "$self" | sed 's/^# \{0,1\}//'; }
 verb=$1
 case "$verb" in
   ''|-h|--help|help) usage; [ -n "$verb" ]; exit $? ;;
@@ -48,7 +49,7 @@ project_root() {
 
 case "$verb" in
   init) exec "$TACK_HOME/libexec/init" "$@" ;;
-  build|test|fmt|dep|ij|stack|ui|device|workflow|workflow-metrics|root) ;;
+  build|test|fmt|dep|ij|stack|ui|device|skills|workflow|workflow-metrics|root) ;;
   *) echo "tack: unknown command: $verb" >&2; usage >&2; exit 2 ;;
 esac
 

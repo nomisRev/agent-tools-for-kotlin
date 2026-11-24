@@ -83,10 +83,8 @@ if [ -n "$web" ]; then
   replaced "$html/compose-html.module-template.yaml" compose-html.module-template.yaml
 fi
 
-directory skills .agents/skills
 directory agents/claude .claude/agents
 directory agents/codex .codex/agents
-rm -f .claude/skills && ln -s ../.agents/skills .claude/skills && echo "linked     .claude/skills -> ../.agents/skills"
 
 upper=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
 # A template holds both frontends between <!--compose--> and <!--web--> marker lines: the other
@@ -101,6 +99,8 @@ fill AGENTS.md | once AGENTS.md
 [ -e CLAUDE.md ] || [ -L CLAUDE.md ] || { ln -s AGENTS.md CLAUDE.md; echo "linked     CLAUDE.md -> AGENTS.md"; }
 fill DECISIONS.md | once DECISIONS.md
 fill tack.toml | once tack.toml
+# The skills tack.toml selects: links into tack, or copies.
+TACK_ROOT=$target "$harness/libexec/skills" sync $([ -n "$link" ] || echo --copy) | tail -1
 fill gitignore | once .gitignore
 sed "s/conduit/$name/g" "$harness/skills/ktor-service-lifecycle/assets/compose.yaml" | once compose.yaml
 if [ -n "$web" ]; then
