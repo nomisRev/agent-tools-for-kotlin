@@ -22,6 +22,10 @@
 # or the modules that failed. A pipe through head or tail still keeps the outcome.
 
 cd "${TACK_ROOT:?run through tack}" || exit 2
+# A Gradle project has its own backend; this file is the Kotlin Toolchain's.
+if [ ! -f project.yaml ] && { [ -f settings.gradle.kts ] || [ -f settings.gradle ]; }; then
+  exec "$TACK_HOME/libexec/gradle" test "$@"
+fi
 
 modules= suite= test= platform= runs=1 pattern_grep= last=
 while [ $# -gt 0 ]; do

@@ -16,6 +16,10 @@
 # names it.
 
 cd "${TACK_ROOT:?run through tack}" || exit 2
+# A Gradle project has its own backend; this file is the Kotlin Toolchain's.
+if [ ! -f project.yaml ] && { [ -f settings.gradle.kts ] || [ -f settings.gradle ]; }; then
+  exec "$TACK_HOME/libexec/gradle" build "$@"
+fi
 
 modules= platforms= warnings= name=
 while [ $# -gt 0 ]; do

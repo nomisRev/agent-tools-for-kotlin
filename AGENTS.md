@@ -21,7 +21,7 @@ never copy the tools.
 
 ```
 bin/tack                 finds the project (project.yaml, settings.gradle(.kts), else git) and runs a verb
-libexec/<verb>           build, test, fmt, dep, ij, stack, ui, device, skills, workflow, workflow-metrics, init
+libexec/<verb>           build, test (gradle: both for a Gradle project), fmt, dep, ij, stack, ui, device, skills, workflow, workflow-metrics, init
 libexec/ktfmt.version    the formatter every project uses, with its checksum beside it
 skills/                  the skills, and packs.toml: which belong together
 libexec/skills           links or copies what a project's tack.toml selects into its .agents/skills
@@ -30,8 +30,9 @@ templates/               what `tack init` writes once
 verification/            tool tests, skill checks and the probe module that compiles skill assets
 ```
 
-`build`, `test` and `dep` speak the Kotlin Toolchain only; a Gradle project gets `fmt`, `ij`,
-`workflow` and the skills today.
+`build` and `test` have two backends, chosen by what the project root holds: the Kotlin Toolchain
+(`project.yaml`, in `libexec/build` and `libexec/test`) and Gradle (`settings.gradle(.kts)`, in
+`libexec/gradle`). Both print the same outcome lines. `dep` speaks the Kotlin Toolchain only.
 
 ## After a change
 
@@ -39,6 +40,7 @@ verification/            tool tests, skill checks and the probe module that comp
 verification/check-skills            metadata, links, the versions skills were written against
 verification/test-runner             tack build, tack test, tack device
 verification/test-tools              tack dep, tack ij, tack ui, tack stack log
+verification/test-gradle             tack build and tack test in a Gradle project
 verification/test-stack              tack stack
 verification/test-formatter          tack fmt
 verification/test-workflow           tack workflow
