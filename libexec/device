@@ -33,17 +33,15 @@
 # adb: PATH, else $ANDROID_HOME/platform-tools, else ~/Library/Android/sdk/platform-tools.
 # AVD names the emulator `up` starts (default amper-37). With several devices connected,
 # ANDROID_SERIAL selects one. Needs jq and the Android CLI (`android`).
-# The app's package is ANDROID_PACKAGE in scripts/project.env; its launcher activity is .MainActivity.
+# The app's package is `package` under [device] in tack.toml; its launcher activity is .MainActivity.
 
 caller=$PWD
 cd "${TACK_ROOT:?run through tack}" || exit 2
 run=build/run
 port=${PORT:-8080}
 avd=${AVD:-amper-37}
-# shellcheck disable=SC1091
-[ -f scripts/project.env ] && . scripts/project.env
-package=${ANDROID_PACKAGE:?tack device: set ANDROID_PACKAGE in scripts/project.env}
-apk=build/tasks/_android_buildAndroidDebug/gradle-project-debug.apk
+module=$("$TACK_HOME/libexec/config" device.module) || module=android
+apk=build/tasks/_${module}_buildAndroidDebug/gradle-project-debug.apk
 marker=$run/device.emulator       # "<avd> <serial>" of the emulator `up` started
 autorotate=$run/device.autorotate # "<serial> <value>": accelerometer_rotation before the first `rotate`
 
@@ -79,6 +77,7 @@ if command -v adb >/dev/null 2>&1; then adb=$(command -v adb)
 elif [ -x "${ANDROID_HOME:-/nonexistent}/platform-tools/adb" ]; then adb=$ANDROID_HOME/platform-tools/adb
 else adb=$HOME/Library/Android/sdk/platform-tools/adb; fi
 [ -x "$adb" ] || { echo "tack device needs adb: on PATH, in \$ANDROID_HOME/platform-tools or in ~/Library/Android/sdk/platform-tools" >&2; exit 2; }
+package=$("$TACK_HOME/libexec/config" device.package) || { echo "tack device: set package under [device] in tack.toml" >&2; exit 2; }
 mkdir -p "$run"
 
 # Runs a program (not a shell function) and ends it at the limit: its status, or 143 when it was ended.
@@ -221,7 +220,7 @@ up() {
     [ -f "$marker" ] && [ "$(cut -d' ' -f2 "$marker")" != "$serial" ] && rm -f "$marker"
     echo "device: $serial connected"
   fi
-  build=$(tack build android) || { echo "$build"; exit 1; }
+  build=$("$TACK_HOME/bin/tack" build "$module") || { echo "$build"; exit 1; }
   echo "$build" | sed -n 1p
   if [ "$1" = fresh ] && adb shell pm path "$package" >/dev/null 2>&1; then
     adb uninstall "$package" >/dev/null 2>&1 || fail "adb could not uninstall $package"

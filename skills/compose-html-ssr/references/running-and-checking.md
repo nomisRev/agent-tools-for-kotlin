@@ -12,7 +12,7 @@ Copy [bundle](../assets/bundle) to `scripts/bundle` and add `/server/resources/s
 
 - Measured for one small island: release 2.5 MB of Wasm, debug 6 MB. `scripts/bundle debug` exists
   for a faster build, not for a check.
-- `scripts/project.env` holds `SERVER_PREPARE=scripts/bundle`: `tack stack up` and
+- `tack.toml` holds `prepare = ["scripts/bundle"]` for the server: `tack stack up` and
   `tack stack restart server` build the bundle before the server starts. After changing an
   island or a page, restart the server; a running one keeps its classes and its bundle.
 - The Wasm file's name is not a content hash, and plain `staticResources` sends no `Cache-Control`

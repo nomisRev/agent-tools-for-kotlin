@@ -10,7 +10,7 @@ never copy the tools.
 - Answers short and technical. Answer a question before editing.
 - Nothing in `bin/` or `libexec/` names a module, a package or an application. A module is an
   argument or is read from the build (`project.yaml`); what only one project knows lives in that
-  project (`scripts/project.env`, `scripts/stack.d/`).
+  project (`tack.toml`, `scripts/stack.d/`).
 - A skill explains the pattern, generalised. Code in a skill or asset is copied as it is, so it
   follows the comment rule of the projects: only what the code cannot say.
 - A verb prints the outcome first and last, the failures, and what to run next. The exit status is
@@ -38,6 +38,7 @@ verification/            tool tests, skill checks and the probe module that comp
 verification/check-skills            metadata, links, the versions skills were written against
 verification/test-runner             tack build, tack test, tack device
 verification/test-tools              tack dep, tack ij, tack ui, tack stack log
+verification/test-stack              tack stack
 verification/test-formatter          tack fmt
 verification/test-workflow           tack workflow
 verification/test-workflow-metrics   tack workflow-metrics

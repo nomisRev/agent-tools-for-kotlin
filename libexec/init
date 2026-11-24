@@ -14,14 +14,14 @@
 #                                              lands there, in one place
 #
 # <name> is the application's root package and database name: lowercase letters and digits,
-# starting with a letter. It goes into AGENTS.md, compose.yaml and scripts/project.env.
+# starting with a letter. It goes into AGENTS.md, compose.yaml and tack.toml.
 #
 # Installed, always replaced (tack owns them): kotlin, kotlin.bat, kotlin-2.5.module-template.yaml,
 #   the agent roles (.claude/agents, .codex/agents) and the skills (.agents/skills,
 #   .claude/skills); with --web scripts/bundle, scripts/browser, browser-checks/browser.mjs and
 #   compose-html.module-template.yaml.
 # Written once, then the application's own: AGENTS.md (CLAUDE.md links to it), DECISIONS.md,
-#   compose.yaml, libs.versions.toml, project.yaml, scripts/project.env, .gitignore, .idecli,
+#   compose.yaml, libs.versions.toml, project.yaml, tack.toml, .gitignore, .idecli,
 #   .workflow/config.json; for the Compose app .mcp.json and .codex/config.toml (the hot-reload
 #   server); with --web browser-checks/package.json.
 # A directory that is in no git repository becomes one (`git init`): tack fmt lists files with git.
@@ -50,7 +50,7 @@ mkdir -p "$target"
 target=$(cd "$target" && pwd)
 [ "$target" != "$harness" ] || { echo "the target is tack itself" >&2; exit 2; }
 cd "$target"
-mkdir -p scripts .claude .codex .workflow .agents
+mkdir -p .claude .codex .workflow .agents
 
 replaced() { # source relative to the harness, destination relative to the target
   mkdir -p "$(dirname "$2")"
@@ -100,7 +100,7 @@ fill() {
 fill AGENTS.md | once AGENTS.md
 [ -e CLAUDE.md ] || [ -L CLAUDE.md ] || { ln -s AGENTS.md CLAUDE.md; echo "linked     CLAUDE.md -> AGENTS.md"; }
 fill DECISIONS.md | once DECISIONS.md
-fill project.env | once scripts/project.env
+fill tack.toml | once tack.toml
 fill gitignore | once .gitignore
 sed "s/conduit/$name/g" "$harness/skills/ktor-service-lifecycle/assets/compose.yaml" | once compose.yaml
 if [ -n "$web" ]; then

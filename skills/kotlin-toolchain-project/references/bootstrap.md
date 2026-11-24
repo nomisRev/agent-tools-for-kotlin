@@ -48,7 +48,7 @@ per-test `Dependencies(...)`, the `Conduit` members beyond the anonymous client)
 back with its sign-in slice. Write `Env`, `env(environment)` and the three `application*.yaml`
 from `ktor-service-lifecycle/references/configuration.md` (typed fields, no validation pass), and
 `Main.kt` with `/health` and `/ready` from `references/app-shape.md`; the environment variable is
-`<NAME>_ENV`, as `scripts/project.env` says.
+`<NAME>_ENV`, as `tack.toml` says.
 
 The frame holds only what the application uses on its first day. A helper, a retry schedule or a
 dependency for a later feature is written by the slice that needs it.

@@ -8,7 +8,8 @@ Applies when creating project.yaml, the module directories or source packages. K
 project.yaml              # the module list
 libs.versions.toml        # every third-party version, once
 kotlin, kotlin.bat        # the wrapper; commit it
-scripts/                  # project.env, stack.d/; bundle and browser (web)
+tack.toml                 # what `tack stack` starts, the Android package
+scripts/                  # stack.d/; bundle and browser (web)
 kotlin-2.5.module-template.yaml   # the Kotlin version and flags every module applies
 compose.yaml              # PostgreSQL for a local run
 api/          module.yaml  src/  test/

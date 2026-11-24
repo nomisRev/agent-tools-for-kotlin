@@ -87,7 +87,7 @@ done
 check "usage: kb" 2 'usage' tack build
 
 # tack device against stand-ins for `android` and `adb`: target matching, argument handling, failures.
-mkdir -p scripts bin; echo 'ANDROID_PACKAGE=gavel.android' > scripts/project.env; real_path=$PATH; PATH=$work/bin:$PATH
+mkdir -p scripts bin; printf '[device]\npackage = "gavel.android"\n' > tack.toml; real_path=$PATH; PATH=$work/bin:$PATH
 field() { printf '{"class":"EditText","resource-id":"amount","text":"%s","state":["FOCUSED"],"bounds":"[0,100][200,300]","center":"[100,200]"}' "$1"; }
 node() { printf '{"resource-id":"%s","bounds":"[0,0][10,10]","center":"%s"}' "$1" "$2"; }
 printf '[%s,{"text":"submit","bounds":"[0,0][10,10]","center":"[5,5]"},{"resource-id":"submit","bounds":"[63,654][1017,780]","center":"[540,717]","children":[{"text":"Sign in","bounds":"[484,690][596,743]","center":"[540,716]"}]},%s,%s,%s]\n' \
