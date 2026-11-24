@@ -10,12 +10,15 @@ The project selects in tack.toml, by pack or by single skill:
   skills = ["testballoon", "server", "spine-routes"]
 
 A directory in .agents/skills that tack did not put there is the project's own skill and is kept.
+A skill of skills/external.toml lives in another repository and is fetched at its pinned commit.
 """
 
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 
 HOME = Path(os.environ.get("TACK_HOME", Path(__file__).resolve().parent.parent))
@@ -23,6 +26,7 @@ ROOT = Path(os.environ.get("TACK_ROOT") or os.getcwd())
 SOURCE = HOME / "skills"
 TARGET = ROOT / ".agents/skills"
 MANAGED = TARGET / ".tack"   # the names tack put there, one per line
+CACHE = Path(os.environ.get("TACK_CACHE") or Path.home() / ".cache/tack") / "skills"
 
 
 def fail(message):
@@ -35,7 +39,35 @@ def packs():
         return tomllib.load(source)
 
 
-def selection(known):
+def external():
+    with (SOURCE / "external.toml").open("rb") as source:
+        return tomllib.load(source)
+
+
+def fetched(name, pin):
+    """The directory of an external skill at its pinned commit, fetched once."""
+    place = CACHE / f"{name}@{pin['commit'][:12]}"
+    if (place / "SKILL.md").is_file():
+        return place
+    CACHE.mkdir(parents=True, exist_ok=True)
+    print(f"fetching   {name} at {pin['commit'][:12]}", file=sys.stderr)
+    with tempfile.TemporaryDirectory(dir=CACHE) as checkout:
+        for command in (
+            ["git", "init", "-q"],
+            ["git", "fetch", "-q", "--depth", "1", pin["repository"], pin["commit"]],
+            ["git", "checkout", "-q", "FETCH_HEAD", "--", pin["path"]],
+        ):
+            done = subprocess.run(command, cwd=checkout, capture_output=True, text=True)
+            if done.returncode != 0:
+                fail(f"{name}: {' '.join(command[:2])} failed: {done.stderr.strip()[:300]}")
+        if not (Path(checkout) / pin["path"] / "SKILL.md").is_file():
+            fail(f"{name}: no SKILL.md at {pin['path']} in {pin['repository']}")
+        shutil.rmtree(place, ignore_errors=True)
+        shutil.move(Path(checkout) / pin["path"], place)
+    return place
+
+
+def selection(known, pinned):
     file = ROOT / "tack.toml"
     try:
         with file.open("rb") as source:
@@ -46,7 +78,7 @@ def selection(known):
         fail(f"tack.toml: {error}")
     if entries is None:
         return None
-    every = {skill for skills in known.values() for skill in skills}
+    every = {skill for skills in known.values() for skill in skills} | set(pinned)
     chosen = []
     for entry in entries:
         if entry in known:
@@ -58,8 +90,10 @@ def selection(known):
     return list(dict.fromkeys(chosen))
 
 
-def listing(known, chosen):
-    for pack, skills in known.items():
+def listing(known, pinned, chosen):
+    packed = {skill for skills in known.values() for skill in skills}
+    single = [name for name in pinned if name not in packed]
+    for pack, skills in [*known.items(), *([("external, in no pack", single)] if single else [])]:
         picked = [skill for skill in skills if chosen and skill in chosen]
         mark = "all" if len(picked) == len(skills) else f"{len(picked)} of {len(skills)}" if picked else "-"
         print(f"{pack} ({mark})")
@@ -69,7 +103,7 @@ def listing(known, chosen):
         print("no `skills` in tack.toml: nothing is selected")
 
 
-def sync(chosen, copy):
+def sync(chosen, pinned, copy):
     if chosen is None:
         fail("tack.toml has no `skills = [...]`")
     if TARGET.is_symlink():
@@ -87,10 +121,11 @@ def sync(chosen, copy):
         if name not in chosen:
             print(f"removed    {name}")
             continue
+        source = fetched(name, pinned[name]) if name in pinned else SOURCE / name
         if copy:
-            shutil.copytree(SOURCE / name, place, symlinks=True)
+            shutil.copytree(source, place, symlinks=True)
         else:
-            place.symlink_to(SOURCE / name)
+            place.symlink_to(source)
         if name not in before:
             print(f"{'copied' if copy else 'linked'}     {name}")
     MANAGED.write_text("".join(f"{name}\n" for name in sorted(chosen)))
@@ -103,11 +138,12 @@ def sync(chosen, copy):
 
 def main(args):
     known = packs()
-    chosen = selection(known)
+    pinned = external()
+    chosen = selection(known, pinned)
     if not args:
-        listing(known, chosen)
+        listing(known, pinned, chosen)
     elif args[0] == "sync" and args[1:] in ([], ["--copy"]):
-        sync(chosen, copy=bool(args[1:]))
+        sync(chosen, pinned, copy=bool(args[1:]))
     else:
         print(__doc__.strip())
         sys.exit(0 if args[0] in ("-h", "--help") else 2)

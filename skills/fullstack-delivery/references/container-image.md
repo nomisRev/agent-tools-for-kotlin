@@ -7,7 +7,8 @@ plugins in `/Users/simonvergauwen/Developer/ktor-amper/ktor-sample`: `ktor-plugi
 `jib-plugin` it depends on. They build with Jib: no Dockerfile, and no Docker daemon for
 `buildImage`. The sample's wrapper pins Kotlin Toolchain 0.12.2 and this harness is on 0.14.0:
 update the wrapper and build the plugins on it before use (not tried). Read the plugins'
-`plugin.yaml` and `src/settings.kt` for the settings.
+`plugin.yaml` and `src/settings.kt` for the settings. To change or write such a plugin, select the
+external skill `kotlin-tooling-kotlin-toolchain-plugin-authoring` in `tack.toml`.
 
 ## Register
 

@@ -1,0 +1,8 @@
+# Skills that live elsewhere, pinned to a commit. `tack skills sync` fetches one the first time a
+# project selects it (into ~/.cache/tack/skills) and then links or copies it like tack's own. Bump
+# the commit after reading what changed upstream.
+
+[kotlin-tooling-kotlin-toolchain-plugin-authoring]
+repository = "https://github.com/Kotlin/kotlin-agent-skills"
+commit = "087f5689c1934135ed58718cdf524525e452b7e9"
+path = "skills/kotlin-tooling-kotlin-toolchain-plugin-authoring"

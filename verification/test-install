@@ -109,6 +109,16 @@ holds "skills: the project's own skill is kept" -f site/.agents/skills/own/SKILL
 check "skills: the listing marks the selection" 0 '* spine-routes' skills
 check "skills: copies on request" 0 'skills: 2 copied' skills sync --copy
 holds "skills: a copy is no link" ! -L site/.agents/skills/spine-routes
+# An external skill, from a local repository standing in for the pinned one.
+(mkdir -p "$work/upstream/skills/far" && cd "$work/upstream" && git init -q && echo '# far' > skills/far/SKILL.md \
+  && git add -A && git -c user.name=t -c user.email=t@example.com commit -q -m far)
+mkdir -p "$work/tack/libexec" "$work/tack/bin"; cp "$root/libexec/skills" "$work/tack/libexec/"; cp -R "$root/skills" "$work/tack/skills"
+printf '[far]\nrepository = "%s"\ncommit = "%s"\npath = "skills/far"\n' "$work/upstream" "$(git -C "$work/upstream" rev-parse HEAD)" > "$work/tack/skills/external.toml"
+far() { (cd "$work/site" && TACK_HOME="$work/tack" TACK_ROOT="$work/site" TACK_CACHE="$work/cache" "$work/tack/libexec/skills" "$@"); }
+sed -i.bak 's/^skills = .*/skills = ["far"]/' site/tack.toml
+check "skills: an external skill is fetched at its commit" 0 'skills: 1 linked' far sync
+has "skills: the external skill's content" site/.agents/skills/far/SKILL.md '# far'
+holds "skills: fetched once" -z "$(far sync 2>&1 | grep fetching)"
 sed -i.bak 's/^skills = .*/skills = ["own"]/' site/tack.toml
 check "skills: an unknown name" 2 'neither a pack nor a skill' skills sync
 

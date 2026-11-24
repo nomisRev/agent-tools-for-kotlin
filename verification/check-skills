@@ -22,7 +22,13 @@ checks() {
     count=$(echo "$packed" | grep -cx "$name")
     [ "$count" -eq 1 ] || echo "$skills/packs.toml: $name is in $count packs, expected 1"
   done
-  echo "$packed" | while read -r name; do [ -f "$skills/$name/SKILL.md" ] || echo "$skills/packs.toml: no skill $name"; done
+  echo "$packed" | while read -r name; do
+    [ -f "$skills/$name/SKILL.md" ] || grep -qx "\[$name\]" "$skills/external.toml" || echo "$skills/packs.toml: no skill $name"
+  done
+  # An external skill is pinned to a full commit, never a branch.
+  sed -n 's/^commit = "\(.*\)"$/\1/p' "$skills/external.toml" | while read -r commit; do
+    echo "$commit" | grep -qE '^[0-9a-f]{40}$' || echo "$skills/external.toml: \"$commit\" is not a full commit"
+  done
   # Each skill names the library versions it was written against; a moved version makes it stale.
   catalog=$(sed '/^\[libraries\]/,$d' libs.versions.toml | sed -n -E 's/^([A-Za-z0-9-]+) = "([^"]+)"$/\1 \2/p'
             sed -n -E 's/^kotlin_cli_version=([^ ]+)$/toolchain \1/p' kotlin)
