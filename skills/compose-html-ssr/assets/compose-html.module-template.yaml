@@ -1,0 +1,13 @@
+# For the modules that hold or render composables (web, browser, server): the Compose compiler
+# plugin without Compose Multiplatform, and the repository of the Compose HTML EAP. Naming a
+# repository replaces the defaults, so Maven Central and Google are listed too.
+repositories:
+  - https://repo1.maven.org/maven2
+  - https://maven.google.com
+  - https://packages.jetbrains.team/maven/p/cmp/dev
+
+settings:
+  kotlin:
+    compilerPlugins:
+      - id: androidx.compose.compiler.plugins.kotlin
+        dependency: $libs.compose.compiler.plugin

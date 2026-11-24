@@ -1,0 +1,1 @@
+../../../skills/exposed-tables/assets/Persistence.kt

@@ -1,0 +1,61 @@
+#!/bin/sh
+# One command for the tools an agent uses in a Kotlin project. Each verb prints the outcome, the
+# failures and what to run next; the exit status is the outcome.
+#
+#   tack build <module>... [-p platform] [-w]      compile; errors as file:line:column
+#   tack test <modules> [suite] [test] [-n runs]   run tests; only the result block
+#   tack fmt check | format <paths>                the pinned ktfmt
+#   tack dep find|grep|src|list|javap              what a dependency declares, without an IDE
+#   tack ij status|info|symbol|callers|problems    ask the running IntelliJ IDEA
+#   tack stack up|down|status|log|restart          the services a running-app check needs
+#   tack ui ... | tack device ...                  drive the desktop app | the Android app
+#   tack workflow ... | tack workflow-metrics ...  the session checkpoint | measurements
+#   tack init <directory> <name> [--web]           lay the agent files into a project
+#   tack root                                      the project these commands act on
+#
+#   tack <verb> --help                             the verb's own usage
+#
+# The project is the nearest directory, from the current one upwards, that holds a project.yaml
+# (Kotlin Toolchain) or a settings.gradle(.kts) (Gradle); without one, the git checkout. TACK_ROOT
+# overrides it. Nothing here names a module: modules are arguments, or read from the build.
+
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case "$link" in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
+done
+TACK_HOME=$(cd "$(dirname "$self")/.." && pwd) || exit 2
+export TACK_HOME
+
+usage() { sed -n '2,19p' "$self" | sed 's/^# \{0,1\}//'; }
+verb=$1
+case "$verb" in
+  ''|-h|--help|help) usage; [ -n "$verb" ]; exit $? ;;
+esac
+shift
+
+project_root() {
+  directory=$PWD
+  while :; do
+    for marker in project.yaml settings.gradle.kts settings.gradle; do
+      [ -f "$directory/$marker" ] && { echo "$directory"; return 0; }
+    done
+    [ "$directory" = / ] && break
+    directory=$(dirname "$directory")
+  done
+  git rev-parse --show-toplevel 2>/dev/null
+}
+
+case "$verb" in
+  init) exec "$TACK_HOME/libexec/init" "$@" ;;
+  build|test|fmt|dep|ij|stack|ui|device|workflow|workflow-metrics|root) ;;
+  *) echo "tack: unknown command: $verb" >&2; usage >&2; exit 2 ;;
+esac
+
+if [ -z "${TACK_ROOT:-}" ]; then
+  TACK_ROOT=$(project_root) && [ -n "$TACK_ROOT" ] ||
+    { echo "tack: no project here: no project.yaml, settings.gradle(.kts) or git checkout above $PWD" >&2; exit 2; }
+fi
+export TACK_ROOT
+[ "$verb" = root ] && { echo "$TACK_ROOT"; exit 0; }
+exec "$TACK_HOME/libexec/$verb" "$@"

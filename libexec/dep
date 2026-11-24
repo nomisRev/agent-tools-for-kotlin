@@ -1,0 +1,135 @@
+#!/bin/sh
+# Read what a dependency really exposes: resolved versions, sources, declarations, bytecode.
+# Works without an IDE. It reads the Kotlin Toolchain's own resolution and its local cache.
+#
+#   tack dep list [-m module] [text]            resolved coordinates of a module (tests included)
+#   tack dep find <name> [-m module]            declarations of <name> in the sources of the dependencies
+#   tack dep grep <regex> [-m module] [-a art]  any text in those sources (-a narrows to artifacts matching art)
+#   tack dep src <artifact>                     unpack one artifact's sources; prints the directory and its files
+#   tack dep javap <artifact> <class>           javap -p of a class (add -c as a third argument for bytecode)
+#   -n <lines>  how many lines list, find, grep and src print (default 20); --all prints every line
+#
+#   tack dep find routeWithRaise                where is it declared, with which overloads
+#   tack dep grep 'maxAttempts' -a exposed      text search in the Exposed sources only
+#   tack dep src ktor-server-sse                then read the files with sed -n
+#   tack dep list -m shared ktor                which Ktor artifacts and versions the app really gets
+#
+# -m defaults to every module of project.yaml. <artifact> is a part of "group:artifact"; the version
+# is the one the module resolves, never a guess. Sources are unpacked once into build/dep/src/.
+# A multiplatform library is read from its -jvm artifact, whose sources jar holds commonMain too.
+# A cut answer ends with "... N more"; a module that cannot be resolved makes the exit status 2.
+
+cd "${TACK_ROOT:?run through tack}" || exit 2
+cache=${KOTLIN_TOOLCHAIN_CACHE:-$HOME/Library/Caches/JetBrains/Kotlin}/.m2.cache
+out=build/dep
+mkdir -p "$out/src"
+failed=$(mktemp); trap 'rm -f "$failed"' EXIT   # resolution failures, written from the subshells of a pipeline
+
+command=$1; [ $# -gt 0 ] && shift
+module= artifact= extra= limit=20
+args=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -m) module=$2; shift 2 ;;
+    -a) artifact=$2; shift 2 ;;
+    -c) extra=-c; shift ;;
+    -n) case "$2" in ""|*[!0-9]*) echo "dep: -n wants a number of lines" >&2; exit 2 ;; esac; limit=$2; shift 2 ;;
+    --all) limit=0; shift ;;
+    *) args="$args
+$1"; shift ;;
+  esac
+done
+arg() { echo "$args" | sed -n "$(($1 + 1))p"; }
+# Print the first $limit lines of stdin (all with --all or -n 0) and say how many were left out.
+bounded() { # what to do for more
+  awk -v n="$limit" -v hint="$1" 'n == 0 || NR <= n { print; next } { more++ } END { if (more) print "... " more " more; " hint }'
+}
+# The exit status: 2 when a module could not be resolved, whatever was printed; otherwise $1.
+finish() { if [ -s "$failed" ]; then exit 2; fi; exit "$1"; }
+
+modules() {
+  if [ -n "$module" ]; then echo "$module"
+  elif [ -f project.yaml ]; then sed -n 's/^ *- *//p' project.yaml | while read -r entry; do basename "$entry"; done
+  else echo .; fi
+}
+
+# "group:artifact:version" per line, as resolved. Cached until a build file changes.
+resolved() {
+  for m in $(modules); do
+    list="$out/$(echo "$m" | tr '/.' '__').resolved"
+    if [ ! -s "$list" ] || [ -n "$(find . -maxdepth 3 \( -name module.yaml -o -name 'libs.versions.toml' -o -name project.yaml -o -name '*.module-template.yaml' \) -newer "$list" -not -path './build/*' 2>/dev/null | head -1)" ]; then
+      target="-m $m"; [ "$m" = . ] && target=
+      # shellcheck disable=SC2086
+      ./kotlin show dependencies $target --include-tests >"$list.raw" 2>&1 || { echo "dep: cannot resolve $m: see $list.raw" >&2; echo "$m" >>"$failed"; rm -f "$list"; continue; }
+      sed -e 's/ (\*)$//' -e 's/ *$//' "$list.raw" \
+        | sed -n -E 's/^.*[ :]([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+):[^ :]+ -> ([^ ]+)$/\1:\2/p; s/^.*[ :]([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[0-9][^ :]*)$/\1/p' \
+        | sort -u >"$list"
+    fi
+    cat "$list"
+  done | sort -u
+}
+
+# Unpack the sources of one coordinate once; prints the directory, or nothing when it has none.
+unpack() {
+  group=${1%%:*}; rest=${1#*:}; name=${rest%%:*}; version=${rest#*:}
+  directory="$out/src/$group/$name/$version"
+  if [ ! -d "$directory" ]; then
+    jar="$cache/$(echo "$group" | tr . /)/$name/$version/$name-$version-sources.jar"
+    [ -f "$jar" ] || return 1
+    mkdir -p "$directory" && unzip -q -o "$jar" -d "$directory" -x 'META-INF/*' 2>/dev/null
+  fi
+  echo "$directory"
+}
+
+# Coordinates to read: every one with sources, narrowed by -a. Skips platform twins other than -jvm.
+selected() {
+  resolved | grep -vE -- '-(ios|macos|tvos|watchos|linux|mingw|js|wasm|android)[a-z0-9]*(-debug|-release)?:[^:]+$' \
+    | awk -F: '{ line[NR] = $0; seen[$1 ":" $2 ":" $3] = 1 } END { for (i = 1; i <= NR; i++) { split(line[i], p, ":"); if (!((p[1] ":" p[2] "-jvm:" p[3]) in seen)) print line[i] } }' \
+    | { if [ -n "$artifact" ]; then grep -F -- "$artifact"; else cat; fi; }
+}
+
+directories() { selected | while read -r coordinate; do unpack "$coordinate"; done; }
+
+case "$command" in
+  list)
+    text=$(arg 1)
+    found=$(resolved | { if [ -n "$text" ]; then grep -F -- "$text"; else cat; fi; })
+    [ -n "$found" ] || { [ -s "$failed" ] || echo "no resolved coordinate${text:+ contains '$text'}"; finish 1; }
+    printf '%s\n' "$found" | bounded "add a text to match, -n <lines> or --all"
+    finish 0 ;;
+  src)
+    artifact=$(arg 1); [ -n "$artifact" ] || { echo "usage: tack dep src <artifact>" >&2; exit 2; }
+    found=$(directories)
+    [ -n "$found" ] || { echo "no resolved artifact with sources matches '$artifact'. Try: tack dep list $artifact"; finish 1; }
+    echo "$found" | while read -r directory; do
+      echo "$directory ($(find "$directory" -type f | wc -l | tr -d ' ') files)"
+      find "$directory" -type f \( -name '*.kt' -o -name '*.java' \) | sed "s|^$directory/|  |" | sort | bounded "list the directory with ide find-files, or -n <lines>, --all"
+    done
+    finish 0 ;;
+  find|grep)
+    query=$(arg 1); [ -n "$query" ] || { echo "usage: tack dep $command <text> [-m module] [-a artifact]" >&2; exit 2; }
+    regex=$query
+    [ "$command" = find ] && regex="(^|[^A-Za-z0-9_])(fun|class|interface|object|val|var|typealias|annotation class|enum class)[^=(]*[ .]$query([^A-Za-z0-9_]|\$)"
+    found=$(directories)
+    [ -n "$found" ] || { echo "no sources to search${artifact:+ for '$artifact'}"; finish 1; }
+    hits=$(echo "$found" | tr '\n' '\0' | xargs -0 grep -rnE --include='*.kt' --include='*.java' -- "$regex" 2>/dev/null)
+    count=$(printf '%s' "$hits" | grep -c '')
+    if [ "$count" -eq 0 ]; then
+      echo "no match for '$query' in $(echo "$found" | wc -l | tr -d ' ') source trees${artifact:+ matching '$artifact'} (binary-only artifacts are not searched)"
+      finish 1
+    fi
+    echo "$hits" | cut -c1-320 | bounded "narrow with -a <artifact> or -m <module>, or -n <lines>, --all"
+    finish 0 ;;
+  javap)
+    artifact=$(arg 1); class=$(arg 2)
+    [ -n "$class" ] || { echo "usage: tack dep javap <artifact> <class> [-c]" >&2; exit 2; }
+    shown=$(selected | while read -r coordinate; do
+      group=${coordinate%%:*}; rest=${coordinate#*:}; name=${rest%%:*}; version=${rest#*:}
+      jar="$cache/$(echo "$group" | tr . /)/$name/$version/$name-$version.jar"
+      [ -f "$jar" ] && unzip -l "$jar" 2>/dev/null | grep -q "$(echo "$class" | tr . /)\.class" && { echo "# $coordinate"; javap -p $extra -cp "$jar" "$class" 2>&1; }
+    done)
+    [ -n "$shown" ] || { echo "no resolved artifact matching '$artifact' has the class $class"; finish 1; }
+    printf '%s\n' "$shown"
+    finish 0 ;;
+  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; [ "$command" = -h ] || [ "$command" = --help ]; exit $? ;;
+esac

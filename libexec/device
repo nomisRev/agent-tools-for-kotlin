@@ -1,0 +1,313 @@
+#!/bin/sh
+# Drive the Android app on an emulator or device from the shell, through the Android CLI and adb.
+# Chain steps with && in one command; every step waits for its target, so no sleeps are needed.
+#
+#   tack device up [fresh]              emulator if no device is connected, tack build android, install (fresh: uninstall
+#                                          first), adb reverse tcp:$PORT (default 8080), launch, wait for the first screen
+#   tack device tree                    the screen: one line per node, "tag | text | bounds" (password text hidden)
+#   tack device wait <tag or text> [s]  until a node has that test tag, or exactly that text (default 30 s)
+#   tack device tap <tag or text>       waits for the node, then taps its centre
+#   tack device type <tag> <text>       taps the field, waits for focus, clears it, types, waits until it holds the
+#                                          text; '' only clears. Printable ASCII only
+#   tack device key enter|tab|back      a key: Enter is the keyboard action (Next, Done) of the single-line field that
+#                                          has focus; Tab moves focus on, and is a tab character in a multi-line field;
+#                                          Back closes a shown keyboard, otherwise leaves the screen
+#   tack device focused                 the test tag of the node that has focus, or "none"
+#   tack device bounds <tag or text>    "left top right bottom" of the node, in pixels
+#   tack device keyboard [shown|hidden [seconds]]   "shown <top edge y>" or "hidden"; with a state, waits for it (10 s)
+#   tack device keyboard hide           closes the keyboard if it is shown (Back, which a shown keyboard consumes)
+#   tack device rotate portrait|landscape           turns auto-rotate off; `down` puts it back
+#   tack device scroll down|up         one swipe: down shows what is further down the screen
+#   tack device kill                    Home, then `am kill`: process death with saved state; `launch` restores
+#   tack device stop | launch           force-stop (state discarded) | start the activity, wait for a screen
+#   tack device shot <file.png>         screenshot
+#   tack device down                    remove the port mapping; stop the emulator only if `up` started it
+#
+#   tack device type email ada@example.com && tack device type password 'correct horse' \
+#     && tack device tap submit && tack device wait signed-in-as && tack device tree
+#
+# The app calls http://localhost:$PORT; `adb reverse` maps that to the server on this machine
+# (tack stack up). A target is matched by test tag first, then by exact text. A step that does
+# not reach its target, or whose adb command fails, prints one line starting with FAILED and exits 1,
+# which stops the chain. No adb or Android CLI call waits longer than its limit.
+# adb: PATH, else $ANDROID_HOME/platform-tools, else ~/Library/Android/sdk/platform-tools.
+# AVD names the emulator `up` starts (default amper-37). With several devices connected,
+# ANDROID_SERIAL selects one. Needs jq and the Android CLI (`android`).
+# The app's package is ANDROID_PACKAGE in scripts/project.env; its launcher activity is .MainActivity.
+
+caller=$PWD
+cd "${TACK_ROOT:?run through tack}" || exit 2
+run=build/run
+port=${PORT:-8080}
+avd=${AVD:-amper-37}
+# shellcheck disable=SC1091
+[ -f scripts/project.env ] && . scripts/project.env
+package=${ANDROID_PACKAGE:?tack device: set ANDROID_PACKAGE in scripts/project.env}
+apk=build/tasks/_android_buildAndroidDebug/gradle-project-debug.apk
+marker=$run/device.emulator       # "<avd> <serial>" of the emulator `up` started
+autorotate=$run/device.autorotate # "<serial> <value>": accelerometer_rotation before the first `rotate`
+
+fail() { echo "FAILED: $*" >&2; exit 1; }
+usage() { echo "usage: tack device $*" >&2; exit 2; }
+
+command=$1; [ $# -gt 0 ] && shift
+case "$command" in
+  up) case "$1" in ""|fresh) ;; *) usage "up [fresh]" ;; esac ;;
+  wait)
+    [ -n "$1" ] || usage "wait <tag or text> [seconds]"
+    case "$2" in *[!0-9]*) usage "wait <tag or text> [seconds]" ;; esac ;;
+  tap|bounds) [ -n "$1" ] || usage "$command <tag or text>" ;;
+  type) [ $# -eq 2 ] && [ -n "$1" ] || usage "type <tag> <text>" ;;
+  keyboard)
+    case "$1" in
+      ""|hide) [ -z "$2" ] || usage "keyboard [shown|hidden [seconds] | hide]" ;;
+      shown|hidden) case "$2" in *[!0-9]*) usage "keyboard [shown|hidden [seconds] | hide]" ;; esac ;;
+      *) usage "keyboard [shown|hidden [seconds] | hide]" ;;
+    esac ;;
+  key) case "$1" in enter|tab|back) ;; *) usage "key enter|tab|back" ;; esac ;;
+  rotate) case "$1" in portrait|landscape) ;; *) usage "rotate portrait|landscape" ;; esac ;;
+  scroll) case "$1" in down|up) ;; *) usage "scroll down|up" ;; esac ;;
+  shot) [ -n "$1" ] || usage "shot <file.png>" ;;
+  tree|focused|kill|stop|launch|down) ;;
+  *) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+
+for tool in jq android; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "tack device needs \`$tool\` on PATH" >&2; exit 2; }
+done
+if command -v adb >/dev/null 2>&1; then adb=$(command -v adb)
+elif [ -x "${ANDROID_HOME:-/nonexistent}/platform-tools/adb" ]; then adb=$ANDROID_HOME/platform-tools/adb
+else adb=$HOME/Library/Android/sdk/platform-tools/adb; fi
+[ -x "$adb" ] || { echo "tack device needs adb: on PATH, in \$ANDROID_HOME/platform-tools or in ~/Library/Android/sdk/platform-tools" >&2; exit 2; }
+mkdir -p "$run"
+
+# Runs a program (not a shell function) and ends it at the limit: its status, or 143 when it was ended.
+bounded() { # seconds, program, arguments...
+  bounded_limit=$1; shift
+  "$@" &
+  bounded_pid=$!
+  # The watchdog waits on a one-second sleep, so ending it takes effect at once and leaves no long sleep behind.
+  (trap 'exit 0' TERM
+   while [ "$bounded_limit" -gt 0 ]; do sleep 1 & wait $!; bounded_limit=$((bounded_limit - 1)); done
+   kill -TERM "$bounded_pid") >/dev/null 2>&1 &
+  bounded_watch=$!
+  wait "$bounded_pid" 2>/dev/null; bounded_status=$?
+  kill -TERM "$bounded_watch" 2>/dev/null; wait "$bounded_watch" 2>/dev/null
+  return "$bounded_status"
+}
+
+serial=
+adb() { bounded 30 "$adb" -s "$serial" "$@"; }             # every adb call names the device
+cli() { bounded 60 android "$@" --device="$serial"; }      # android <command...>, on the same device
+devices() { bounded 15 "$adb" devices 2>/dev/null | awk 'NR > 1 && $2 == "device" { print $1 }'; }
+connected() { devices | grep -qx "$1"; }
+gone() { ! connected "$1"; }
+
+# The one device every call uses: ANDROID_SERIAL, else the only one connected. Status 3: none is connected.
+select_device() {
+  listed=$(devices)
+  if [ -n "$ANDROID_SERIAL" ]; then
+    echo "$listed" | grep -qx "$ANDROID_SERIAL" || fail "ANDROID_SERIAL=$ANDROID_SERIAL is not a connected device"
+    serial=$ANDROID_SERIAL; return 0
+  fi
+  case $(echo "$listed" | grep -c .) in
+    0) return 3 ;;
+    1) serial=$listed ;;
+    *) fail "several devices: set ANDROID_SERIAL to one of $(echo $listed)" ;;
+  esac
+}
+
+# The screen as a flat list. The first call on a device prints an installation line before the JSON.
+nodes() {
+  cli layout 2>/dev/null | sed -n '/^\[/,$p' | jq -c '[.. | objects | select(has("bounds")) | {
+    tag: ."resource-id", text, bounds, center,
+    focused: ((.state // []) | index("FOCUSED") != null),
+    password: ((.interactions // []) | index("PASSWORD") != null)}]' 2>/dev/null
+}
+# Prints JSON as it is: this shell's echo would turn the \t or \n of a field's text into the character, which jq refuses.
+json() { printf '%s\n' "$1"; }
+show() { jq -r '.[] | select(.tag or .text) | "\(.tag // "-") | \(if .password and .text then "<password>" else .text // "-" end) | \(.bounds)"'; }
+# The first node whose test tag equals the target, otherwise the first whose text equals it.
+pick() { jq -c --arg t "$1" '(map(select(.tag == $t)) + map(select(.text == $t)))[0] // empty'; }
+
+await() { # target, seconds, [jq condition on the node, its $v] -> the node
+  await_deadline=$(($(date +%s) + ${2:-30}))
+  while :; do
+    found=$(nodes | pick "$1")
+    [ -n "$found" ] && [ -n "$3" ] && found=$(json "$found" | jq -c --arg v "$4" "select($3)")
+    [ -n "$found" ] && { json "$found"; return 0; }
+    [ "$(date +%s)" -ge "$await_deadline" ] && return 1
+    sleep 1
+  done
+}
+
+until_true() { # seconds, command...: polls until the command succeeds
+  until_deadline=$(($(date +%s) + $1)); shift
+  until "$@"; do [ "$(date +%s)" -ge "$until_deadline" ] && return 1; sleep 1; done
+}
+
+tap() { # a node, its name: taps the centre, which must be a point on the screen
+  point=$(json "$1" | jq -r '.center // "" | capture("^\\[(?<x>[0-9]+),(?<y>[0-9]+)\\]$") | "\(.x) \(.y)"' 2>/dev/null)
+  [ -n "$point" ] || fail "'$2' has no centre to tap (centre $(json "$1" | jq -c .center), bounds $(json "$1" | jq -c .bounds))"
+  screen=$(adb shell dumpsys window displays | sed -n 's/.* cur=\([0-9][0-9]*\)x\([0-9][0-9]*\) .*/\1 \2/p' | sed -n 1p)
+  [ -n "$screen" ] || fail "the screen size cannot be read from dumpsys window displays"
+  [ "${point% *}" -lt "${screen% *}" ] && [ "${point#* }" -lt "${screen#* }" ] || fail "'$2' is outside the screen: centre $point, screen $screen"
+  adb shell input tap $point >/dev/null || fail "adb could not tap '$2' at $point"
+}
+
+foreground() { adb shell dumpsys activity activities 2>/dev/null | sed -n '/topResumedActivity/{p;q;}' | grep -q " $package/"; }
+background() { ! foreground; }
+running() { [ -n "$(adb shell pidof "$package" 2>/dev/null | tr -d '\r')" ]; }
+dead() { adb shell am kill "$package" >/dev/null 2>&1; ! running; }
+on_screen() { [ -n "$(nodes | jq -c 'map(select(.tag)) | .[0] // empty')" ]; }
+rotated() { [ "$(adb shell dumpsys window displays | sed -n 's/.*mDisplayRotation=ROTATION_\([0-9]*\).*/\1/p' | sed -n 1p)" = "$1" ]; }
+
+keyboard() { # prints "shown <top edge y>" or "hidden"; fails when dumpsys does not say which
+  dump=$(adb shell dumpsys window 2>/dev/null) || return 1
+  ime=$(printf '%s\n' "$dump" | sed -n '/InsetsSource id=[0-9a-f]* type=ime/p' | sed -n 1p)
+  case "$ime" in
+    *" visible=true"*)
+      top=$(printf '%s\n' "$ime" | sed -n 's/.* frame=\[[0-9]*,\([0-9][0-9]*\)\]\[.*/\1/p')
+      [ -n "$top" ] || return 1
+      echo "shown $top" ;;
+    *" visible=false"*) echo hidden ;;
+    *) return 1 ;;
+  esac
+}
+keyboard_state() { keyboard || fail "the keyboard's state cannot be read from adb shell dumpsys window"; }
+keyboard_is() { case "$(keyboard)" in "$1"*) return 0 ;; *) return 1 ;; esac; }
+
+# Right after a cold boot the activity manager refuses a start for some seconds: asked again until it accepts.
+start_activity() { adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$package/.MainActivity" >/dev/null 2>&1; }
+launch() {
+  until_true 30 start_activity || fail "am start $package/.MainActivity was refused for 30s"
+  until_true 15 foreground || fail "$package is not in the foreground after 15s"
+  until_true 30 on_screen || fail "$package shows no tagged node after 30s"
+  echo "ok: launch"
+}
+
+type_text() { # tag, text
+  if printf %s "$2" | LC_ALL=C grep -q '[^ -~]'; then fail "type sends printable ASCII only (adb shell input text); '$1' was left as it is"; fi
+  node=$(await "$1" 30) || fail "'$1' not found after 30s"
+  tap "$node" "$1"
+  # Text sent before the field has focus and an input connection loses its first characters.
+  node=$(await "$1" 10 .focused) || fail "'$1' did not take focus within 10s"
+  until_true 3 keyboard_is shown
+  if [ -n "$(json "$node" | jq -r '.text // ""')" ]; then
+    # Select all, then delete: one step whatever the length and however many lines the field wraps to.
+    adb shell "input keycombination KEYCODE_CTRL_LEFT KEYCODE_A && input keyevent KEYCODE_DEL" >/dev/null || fail "adb could not clear '$1'"
+    await "$1" 10 '(.text // "") == ""' >/dev/null || fail "'$1' is not empty 10s after select-all and delete"
+  fi
+  if [ -n "$2" ]; then
+    # `input text` reads %s as a space and has no escape for it, so a literal %s is sent as two
+    # texts, "…%" and "s…". The single quotes are for the device's shell.
+    separator=$(printf '\037')
+    text=$(printf %s "$2" | sed "s/%s/%${separator}s/g; s/'/'\\\\''/g; s/ /%s/g; s/${separator}/' \&\& input text '/g")
+    adb shell "input text '$text'" >/dev/null || fail "adb could not type into '$1'"
+  fi
+  await "$1" 10 '(.text // "") == $v' "$2" >/dev/null || fail "'$1' does not hold the typed text after 10s"
+  echo "ok: type $1"
+}
+
+up() {
+  select_device
+  if [ $? -eq 3 ]; then
+    bounded 600 android emulator start "$avd" >"$run/emulator.log" 2>&1 || fail "emulator $avd did not start; see $run/emulator.log and ~/.android/$avd/emulator.log"
+    select_device || fail "emulator $avd started, but adb lists no device"
+    echo "$avd $serial" >"$marker"
+    echo "device: emulator $avd started ($serial)"
+  else
+    # A device this script did not start is never stopped by `down`.
+    [ -f "$marker" ] && [ "$(cut -d' ' -f2 "$marker")" != "$serial" ] && rm -f "$marker"
+    echo "device: $serial connected"
+  fi
+  build=$(tack build android) || { echo "$build"; exit 1; }
+  echo "$build" | sed -n 1p
+  if [ "$1" = fresh ] && adb shell pm path "$package" >/dev/null 2>&1; then
+    adb uninstall "$package" >/dev/null 2>&1 || fail "adb could not uninstall $package"
+  fi
+  cli install --apks="$apk" >"$run/device.install.log" 2>&1 || fail "install: $(tail -1 "$run/device.install.log")"
+  echo "install: ok$([ "$1" = fresh ] && echo ' (fresh: app data and grants removed)')"
+  adb reverse "tcp:$port" "tcp:$port" >/dev/null || fail "adb reverse tcp:$port was refused"
+  echo "reverse: the device's localhost:$port is this machine's port $port"
+  launch
+}
+
+down() {
+  [ -z "$ANDROID_SERIAL" ] && [ -f "$marker" ] && connected "$(cut -d' ' -f2 "$marker")" && serial=$(cut -d' ' -f2 "$marker")
+  [ -n "$serial" ] || select_device
+  status=0
+  if [ -n "$serial" ]; then
+    if adb reverse --remove "tcp:$port" >/dev/null 2>&1; then echo "reverse: tcp:$port removed"; else echo "reverse: no mapping of tcp:$port on $serial"; fi
+    if [ -f "$autorotate" ] && [ "$(cut -d' ' -f1 "$autorotate")" = "$serial" ]; then
+      if adb shell settings put system accelerometer_rotation "$(cut -d' ' -f2 "$autorotate")"; then echo "rotation: auto-rotate as before ($(cut -d' ' -f2 "$autorotate"))"; rm -f "$autorotate"
+      else echo "FAILED: auto-rotate was not restored on $serial" >&2; status=1; fi
+    fi
+  else echo "reverse: no device connected"; fi
+  if [ ! -f "$marker" ]; then echo "emulator: not started by this script, left as it is"; return "$status"; fi
+  started=$(cut -d' ' -f1 "$marker"); its=$(cut -d' ' -f2 "$marker")
+  if gone "$its"; then echo "emulator: $started ($its) is already gone"; rm -f "$marker" "$autorotate"; return "$status"; fi
+  [ "$(bounded 15 "$adb" -s "$its" emu avd name 2>/dev/null | sed -n 1p | tr -d '\r')" = "$started" ] \
+    || { rm -f "$marker"; fail "$its is not the emulator $started that \`up\` started; left running"; }
+  bounded 60 android emulator stop "$started" >"$run/emulator-stop.log" 2>&1 || fail "android emulator stop $started failed: $(tail -1 "$run/emulator-stop.log")"
+  until_true 30 gone "$its" || fail "emulator $started ($its) is still listed by adb 30s after the stop"
+  echo "emulator: $started ($its) stopped"; rm -f "$marker" "$autorotate"
+  return "$status"
+}
+
+case "$command" in
+  up) up "$1"; exit ;;
+  down) down; exit ;;
+esac
+select_device || fail "no device connected: tack device up"
+case "$command" in
+  tree) screen=$(nodes); [ -n "$screen" ] || fail "android layout returned no tree"; json "$screen" |show ;;
+  wait) await "$1" "${2:-30}" >/dev/null || fail "'$1' not found after ${2:-30}s"; echo "ok: $1" ;;
+  tap) node=$(await "$1" 30) || fail "'$1' not found after 30s"; tap "$node" "$1"; echo "ok: tap $1" ;;
+  type) type_text "$1" "$2" ;;
+  key)
+    case "$1" in enter) code=KEYCODE_ENTER ;; tab) code=KEYCODE_TAB ;; back) code=KEYCODE_BACK ;; esac
+    adb shell input keyevent "$code" >/dev/null || fail "adb could not send $1"
+    echo "ok: key $1" ;;
+  focused) screen=$(nodes); [ -n "$screen" ] || fail "android layout returned no tree"; json "$screen" |jq -r '(map(select(.focused and .tag))[0].tag) // "none"' ;;
+  bounds)
+    node=$(await "$1" 30) || fail "'$1' not found after 30s"
+    json "$node" | jq -r '.bounds | gsub("[^0-9-]+"; " ") | ltrimstr(" ") | rtrimstr(" ")' ;;
+  keyboard)
+    state=$(keyboard_state) || exit 1
+    case "$1" in
+      shown|hidden) until_true "${2:-10}" keyboard_is "$1" || fail "the keyboard is not $1 after ${2:-10}s" ;;
+      hide)
+        case "$state" in shown*)
+          adb shell input keyevent KEYCODE_BACK >/dev/null || fail "adb could not send Back"
+          until_true 10 keyboard_is hidden || fail "the keyboard is still shown 10s after Back" ;;
+        esac ;;
+    esac
+    keyboard_state ;;
+  rotate)
+    case "$1" in portrait) rotation=0 ;; landscape) rotation=1 ;; esac
+    if [ ! -f "$autorotate" ] || [ "$(cut -d' ' -f1 "$autorotate")" != "$serial" ]; then
+      before=$(adb shell settings get system accelerometer_rotation | tr -d '\r') || fail "adb could not read the auto-rotate setting"
+      case "$before" in 0|1) echo "$serial $before" >"$autorotate" ;; *) fail "unexpected auto-rotate setting '$before'" ;; esac
+    fi
+    adb shell "settings put system accelerometer_rotation 0 && settings put system user_rotation $rotation" || fail "adb could not set the rotation"
+    until_true 15 rotated $((rotation * 90)) || fail "the display is not $1 after 15s"
+    echo "ok: $1" ;;
+  kill)
+    running || fail "$package is not running"
+    adb shell input keyevent KEYCODE_HOME >/dev/null || fail "adb could not send Home"
+    until_true 10 background || fail "$package is still in the foreground 10s after Home"
+    until_true 15 dead || fail "$package is still running 15s after am kill"
+    echo "ok: process killed in the background" ;;
+  scroll) # A swipe inside the area both orientations of a phone screen share; slow enough not to fling.
+    case "$1" in down) from=700 to=300 ;; up) from=300 to=700 ;; esac
+    adb shell input swipe 540 "$from" 540 "$to" 600 || fail "input swipe failed"
+    echo "ok: scroll $1" ;;
+  stop) adb shell am force-stop "$package" || fail "am force-stop $package failed"; echo "ok: stopped" ;;
+  launch) launch ;;
+  shot)
+    case "$1" in /*) file=$1 ;; *) file=$caller/$1 ;; esac
+    rm -f "$file"
+    cli screen capture --output="$file" >/dev/null 2>&1 && [ -s "$file" ] || fail "no screenshot written to $file"
+    echo "ok: $file" ;;
+esac

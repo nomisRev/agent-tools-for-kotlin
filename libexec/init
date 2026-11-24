@@ -1,0 +1,120 @@
+#!/bin/sh
+# Lay the agent files into an application's directory: the Kotlin Toolchain wrapper, the agent
+# roles, the skills and an AGENTS.md. The directory may be new or hold a project already; nothing
+# that exists is overwritten unless tack installed it before (see "Again" below). The tools are not
+# copied: they are `tack` itself, on the PATH.
+#
+#   tack init <directory> <name> [--web] [--link]
+#
+#   tack init ~/Developer/conduit conduit      the Compose Multiplatform app (desktop, Android)
+#   tack init ~/Developer/tally tally --web    the web frontend instead: server-rendered Compose
+#                                              HTML with hydrated islands (compose-html-ssr)
+#   --link                                     skills and agent roles are symbolic links into tack:
+#                                              a correction made while building the application
+#                                              lands there, in one place
+#
+# <name> is the application's root package and database name: lowercase letters and digits,
+# starting with a letter. It goes into AGENTS.md, compose.yaml and scripts/project.env.
+#
+# Installed, always replaced (tack owns them): kotlin, kotlin.bat, kotlin-2.5.module-template.yaml,
+#   the agent roles (.claude/agents, .codex/agents) and the skills (.agents/skills,
+#   .claude/skills); with --web scripts/bundle, scripts/browser, browser-checks/browser.mjs and
+#   compose-html.module-template.yaml.
+# Written once, then the application's own: AGENTS.md (CLAUDE.md links to it), DECISIONS.md,
+#   compose.yaml, libs.versions.toml, project.yaml, scripts/project.env, .gitignore, .idecli,
+#   .workflow/config.json; for the Compose app .mcp.json and .codex/config.toml (the hot-reload
+#   server); with --web browser-checks/package.json.
+# A directory that is in no git repository becomes one (`git init`): tack fmt lists files with git.
+#
+# Again: run it again with the same arguments after tack changed; it replaces the first group and
+# leaves the second alone. It prints one line per file it wrote or kept.
+#
+# Not installed: modules and sources. `kotlin-toolchain-project` (references/bootstrap.md) is the
+# next step.
+
+set -eu
+harness=${TACK_HOME:?run through tack}
+
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+link= web=
+[ $# -ge 2 ] || usage
+target=$1; name=$2; shift 2
+for option in "$@"; do
+  case "$option" in --link) link=1 ;; --web) web=1 ;; *) echo "unknown option: $option" >&2; exit 2 ;; esac
+done
+# grep under the C locale: a shell's [a-z] also matches capitals under some collations.
+printf '%s' "$name" | LC_ALL=C grep -qE '^[a-z]' || { echo "name must start with a lowercase letter: $name" >&2; exit 2; }
+printf '%s' "$name" | LC_ALL=C grep -qE '^[a-z0-9]+$' || { echo "name must be lowercase letters and digits: $name" >&2; exit 2; }
+
+mkdir -p "$target"
+target=$(cd "$target" && pwd)
+[ "$target" != "$harness" ] || { echo "the target is tack itself" >&2; exit 2; }
+cd "$target"
+mkdir -p scripts .claude .codex .workflow .agents
+
+replaced() { # source relative to the harness, destination relative to the target
+  mkdir -p "$(dirname "$2")"
+  rm -rf "$2"
+  cp -p "$harness/$1" "$2"
+  echo "installed  $2"
+}
+
+once() { # destination; content on stdin
+  if [ -e "$1" ] || [ -L "$1" ]; then cat >/dev/null; echo "kept       $1"; return 0; fi
+  mkdir -p "$(dirname "$1")"
+  cat >"$1"
+  echo "written    $1"
+}
+
+directory() { # source directory relative to the harness, destination: a link or a copy
+  rm -rf "$2"
+  if [ -n "$link" ]; then ln -s "$harness/$1" "$2"; echo "linked     $2 -> $harness/$1"
+  else cp -Rp "$harness/$1" "$2"; echo "installed  $2/"; fi
+}
+
+for tool in kotlin kotlin.bat kotlin-2.5.module-template.yaml; do
+  replaced "$tool" "$tool"
+done
+html=skills/compose-html-ssr/assets
+if [ -n "$web" ]; then
+  replaced "$html/bundle" scripts/bundle
+  replaced "$html/browser" scripts/browser
+  replaced "$html/browser.mjs" browser-checks/browser.mjs
+  replaced "$html/compose-html.module-template.yaml" compose-html.module-template.yaml
+fi
+
+directory skills .agents/skills
+directory agents/claude .claude/agents
+directory agents/codex .codex/agents
+rm -f .claude/skills && ln -s ../.agents/skills .claude/skills && echo "linked     .claude/skills -> ../.agents/skills"
+
+upper=$(printf '%s' "$name" | tr '[:lower:]' '[:upper:]')
+# A template holds both frontends between <!--compose--> and <!--web--> marker lines: the other
+# one's lines go, then the markers.
+if [ -n "$web" ]; then other=compose; else other=web; fi
+fill() {
+  sed -e "/^<!--$other-->\$/,/^<!--\/$other-->\$/d" -e '/^<!--\/\{0,1\}[a-z]*-->$/d' \
+    -e "s|@NAME@|$name|g" -e "s|@UPPER@|$upper|g" -e "s|@HARNESS@|$harness|g" "$harness/templates/$1"
+}
+
+fill AGENTS.md | once AGENTS.md
+[ -e CLAUDE.md ] || [ -L CLAUDE.md ] || { ln -s AGENTS.md CLAUDE.md; echo "linked     CLAUDE.md -> AGENTS.md"; }
+fill DECISIONS.md | once DECISIONS.md
+fill project.env | once scripts/project.env
+fill gitignore | once .gitignore
+sed "s/conduit/$name/g" "$harness/skills/ktor-service-lifecycle/assets/compose.yaml" | once compose.yaml
+if [ -n "$web" ]; then
+  cat "$harness/$html/package.json" | once browser-checks/package.json
+  # The agent roles alone: no MCP server belongs to the web frontend.
+  sed -n '/^# Subagent roles/,$p' "$harness/templates/codex-config.toml" | once .codex/config.toml
+else
+  cat "$harness/templates/mcp.json" | once .mcp.json
+  cat "$harness/templates/codex-config.toml" | once .codex/config.toml
+fi
+cat "$harness/templates/idecli" | once .idecli
+cat "$harness/templates/workflow-config.json" | once .workflow/config.json
+printf 'modules: []\n' | once project.yaml
+printf '[versions]\n\n[libraries]\n' | once libs.versions.toml
+
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { git init -q -b main && echo "created    .git (git init)"; }
+echo "next: read .agents/skills/kotlin-toolchain-project/references/bootstrap.md"

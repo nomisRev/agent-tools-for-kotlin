@@ -1,0 +1,97 @@
+#!/bin/sh
+# Exercise the real scripts/install into temporary directories, and the application commands of
+# scripts/stack. No toolchain, Docker or network is needed.
+# What is checked: both frontends get their own tools and an AGENTS.md without template markers, a
+# second run replaces the harness's files and keeps the application's, --link links skills and
+# roles, a bad name or option is exit 2, and tack stack runs scripts/stack.d/<command>.
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+cd "$work" || exit 1
+cases=0
+
+check() { # name, expected exit code, expected text ('' for any), command...
+  name=$1 code=$2 text=$3; shift 3
+  output=$("$@" 2>&1); status=$?
+  [ "$status" -eq "$code" ] || { echo "FAILED $name: exit $status, expected $code"; echo "$output"; exit 1; }
+  [ -z "$text" ] || echo "$output" | grep -qF -- "$text" || { echo "FAILED $name: output lacks '$text'"; echo "$output"; exit 1; }
+  cases=$((cases + 1))
+}
+holds() { # name, test arguments...
+  name=$1; shift
+  test "$@" || { echo "FAILED $name: test $*"; exit 1; }
+  cases=$((cases + 1))
+}
+has() { # name, file, text
+  grep -qF -- "$3" "$2" || { echo "FAILED $1: $2 lacks '$3'"; exit 1; }
+  cases=$((cases + 1))
+}
+lacks() { # name, file, text
+  grep -qF -- "$3" "$2" && { echo "FAILED $1: $2 has '$3'"; exit 1; }
+  cases=$((cases + 1))
+}
+
+# --- the Compose app
+check "compose: installs" 0 'next: read' "$root/bin/tack" init "$work/app" conduit
+holds "compose: the toolchain wrapper is executable" -x app/kotlin
+holds "compose: no copied tool" ! -e app/kb
+holds "compose: a git repository" -d app/.git
+holds "compose: skills are a copy" ! -L app/.agents/skills
+holds "compose: a skill is there" -f app/.agents/skills/slice-delegation/SKILL.md
+holds "compose: CLAUDE.md links to AGENTS.md" "$(readlink app/CLAUDE.md)" = AGENTS.md
+holds "compose: no web script" ! -e app/scripts/bundle
+has "compose: AGENTS.md names the application" app/AGENTS.md '# conduit'
+has "compose: AGENTS.md has the MVI rule" app/AGENTS.md 'The app is MVI'
+lacks "compose: AGENTS.md has no web text" app/AGENTS.md 'compose-html-ssr'
+lacks "compose: AGENTS.md has no marker" app/AGENTS.md '<!--'
+lacks "compose: AGENTS.md has no placeholder" app/AGENTS.md '@NAME@'
+lacks "compose: AGENTS.md has no harness placeholder" app/AGENTS.md '@HARNESS@'
+has "compose: the environment variable is in capitals" app/scripts/project.env 'ENV_VARIABLE=CONDUIT_ENV'
+has "compose: the Android package" app/scripts/project.env 'ANDROID_PACKAGE=conduit.android'
+has "compose: the database is the application's" app/compose.yaml 'POSTGRES_DB: conduit'
+has "compose: the hot-reload server" app/.mcp.json 'compose-hot-reload'
+
+# --- again: the harness's files are replaced, the application's are kept
+echo changed > app/kotlin; echo mine >> app/AGENTS.md; printf 'modules:\n  - api\n' > app/project.yaml
+check "again: says what it kept" 0 'kept       AGENTS.md' "$root/bin/tack" init "$work/app" conduit
+holds "again: the wrapper is tack's again" "$(cat app/kotlin)" = "$(cat "$root/kotlin")"
+has "again: AGENTS.md keeps the application's edit" app/AGENTS.md 'mine'
+has "again: project.yaml keeps its modules" app/project.yaml '  - api'
+
+# --- the web frontend, linked
+check "web: installs" 0 'linked     .agents/skills' "$root/bin/tack" init "$work/site" tally --web --link
+for tool in scripts/bundle scripts/browser; do
+  holds "web: $tool is executable" -x "site/$tool"
+done
+holds "web: no desktop driver" ! -e site/scripts/ui
+holds "web: no device driver" ! -e site/scripts/device
+holds "web: no MCP configuration" ! -e site/.mcp.json
+holds "web: skills link to the harness" "$(readlink site/.agents/skills)" = "$root/skills"
+holds "web: roles link to the harness" "$(readlink site/.claude/agents)" = "$root/agents/claude"
+holds "web: the Compose template" -f site/compose-html.module-template.yaml
+holds "web: the browser helper" -f site/browser-checks/browser.mjs
+has "web: AGENTS.md has the page rule" site/AGENTS.md 'A page is a document the server renders'
+lacks "web: AGENTS.md has no MVI rule" site/AGENTS.md 'The app is MVI'
+lacks "web: AGENTS.md has no marker" site/AGENTS.md '<!--'
+has "web: the bundle is built before the server" site/scripts/project.env 'SERVER_PREPARE=scripts/bundle'
+lacks "web: no Android package" site/scripts/project.env 'ANDROID_PACKAGE'
+has "web: the bundle is not committed" site/.gitignore '/server/resources/static/'
+has "web: Codex keeps the roles" site/.codex/config.toml '[agents.reviewer]'
+lacks "web: Codex has no MCP server" site/.codex/config.toml 'mcp_servers'
+
+# --- refusals
+check "a name with a capital" 2 'name must start with a lowercase letter' "$root/bin/tack" init "$work/x" Tally
+check "a name with a dash" 2 'lowercase letters and digits' "$root/bin/tack" init "$work/x" my-app
+check "an unknown option" 2 'unknown option: --wasm' "$root/bin/tack" init "$work/x" tally --wasm
+check "no name" 2 'tack init <directory> <name>' "$root/bin/tack" init "$work/x"
+check "the harness itself" 2 'the target is tack itself' "$root/bin/tack" init "$root" tally
+holds "a refusal writes nothing" ! -e x
+
+# --- tack stack: an application's own command
+mkdir -p site/scripts/stack.d
+printf '#!/bin/sh\necho "greeted $1 on port $PORT in $(basename "$PWD")"\n' > site/scripts/stack.d/greet
+chmod +x site/scripts/stack.d/greet
+check "stack: runs the application's command" 0 'greeted ada on port 9090 in site' env PORT=9090 TACK_ROOT="$work/site" "$root/bin/tack" stack greet ada
+check "stack: lists the application's commands" 2 'application commands: greet' env TACK_ROOT="$work/site" "$root/bin/tack" stack
+check "stack: an unknown command is usage" 2 'tack stack up' env TACK_ROOT="$work/site" "$root/bin/tack" stack nothing
+
+echo "install: $cases cases passed"

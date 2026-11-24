@@ -1,0 +1,20 @@
+settings:
+  kotlin:
+    version: 2.5.0-RC
+    freeCompilerArgs:
+      - -Xfull-value-classes
+      - -Xexplicit-context-arguments
+      - -Xreturn-value-checker=full
+      - -Xname-based-destructuring=complete
+      - -Xcontext-sensitive-resolution
+      - -Xcollection-literals
+      - -Xcompanion-blocks-and-extensions
+      - -Xwarning-level=RETURN_VALUE_NOT_USED:error
+      - -XXLanguage:+FullValueClasses
+      - -XXLanguage:+CompanionBlocksAndExtensions
+      - -Xwarning-level=RETURN_VALUE_NOT_USED_COERCION:error
+      - -Wextra
+      - -Xwarning-level=UNREACHABLE_CODE:error
+#      - -Xwarning-level=UNUSED_EXPRESSION:error
+      - -Xwarning-level=UNCHECKED_CAST:error
+      - -Xwarning-level=REDUNDANT_ELSE_IN_WHEN:error

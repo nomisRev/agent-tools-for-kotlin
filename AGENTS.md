@@ -1,0 +1,47 @@
+# tack
+
+The shared agent gear for Kotlin projects: one command (`bin/tack`, on the PATH), the skills
+(`skills/`), the agent roles (`agents/`), the templates `tack init` writes (`templates/`) and the
+checks that keep them true (`verification/`). Projects link or copy the skills and roles; they
+never copy the tools.
+
+## Rules
+
+- Answers short and technical. Answer a question before editing.
+- Nothing in `bin/` or `libexec/` names a module, a package or an application. A module is an
+  argument or is read from the build (`project.yaml`); what only one project knows lives in that
+  project (`scripts/project.env`, `scripts/stack.d/`).
+- A skill explains the pattern, generalised. Code in a skill or asset is copied as it is, so it
+  follows the comment rule of the projects: only what the code cannot say.
+- A verb prints the outcome first and last, the failures, and what to run next. The exit status is
+  the outcome.
+- Commit only when asked.
+
+## Layout
+
+```
+bin/tack                 finds the project (project.yaml, settings.gradle(.kts), else git) and runs a verb
+libexec/<verb>           build, test, fmt, dep, ij, stack, ui, device, workflow, workflow-metrics, init
+libexec/ktfmt.version    the formatter every project uses, with its checksum beside it
+skills/                  linked or copied into a project's .agents/skills
+agents/claude, codex     the implementer and reviewer roles
+templates/               what `tack init` writes once
+verification/            tool tests, skill checks and the probe module that compiles skill assets
+```
+
+`build`, `test` and `dep` speak the Kotlin Toolchain only; a Gradle project gets `fmt`, `ij`,
+`workflow` and the skills today.
+
+## After a change
+
+```
+verification/check-skills            metadata, links, the versions skills were written against
+verification/test-runner             tack build, tack test, tack device
+verification/test-tools              tack dep, tack ij, tack ui, tack stack log
+verification/test-formatter          tack fmt
+verification/test-workflow           tack workflow
+verification/test-workflow-metrics   tack workflow-metrics
+verification/test-install            tack init
+cd verification && tack test probe   the copyable assets against PostgreSQL (needs Docker)
+verification/record-evidence         all of the above, then fingerprints in evidence.json
+```

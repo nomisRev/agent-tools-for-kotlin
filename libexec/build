@@ -1,0 +1,81 @@
+#!/bin/sh
+# Build modules with the Kotlin Toolchain and print only the outcome.
+#
+#   tack build <module>... [-p platform]... [-w]
+#
+#   tack build server                      one module, every platform it has
+#   tack build api server shared           several modules in one toolchain run
+#   tack build shared -p jvm               one platform (repeat -p for more)
+#   tack build server -w                   list the warnings too (otherwise only their count)
+#   tack build all                         every module of project.yaml
+#
+# Prints the outcome; when it lists errors (or warnings with -w), the outcome also comes first.
+# Errors are printed once as "file:line:column: error: message" (the same error on several targets
+# is printed once). The last line is always the outcome, so a pipe through head or tail keeps it.
+# The toolchain's full output is in build/kb/<modules>.log; a failure without a compiler error
+# names it.
+
+cd "${TACK_ROOT:?run through tack}" || exit 2
+
+modules= platforms= warnings= name=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) [ $# -ge 2 ] && [ -n "$2" ] || { echo "-p requires a platform" >&2; exit 2; }
+        platforms="$platforms -p $2"; shift 2 ;;
+    -w) warnings=1; shift ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) modules="$modules -m $1"; name="${name:+$name+}$1"; shift ;;
+  esac
+done
+[ -n "$modules" ] || { echo "usage: tack build <module>... [-p platform]... [-w]" >&2; exit 2; }
+[ "$name" = all ] && modules=
+
+# The compiler's diagnostics as "file:line:column: error: message", once per location (targets repeat them).
+diagnostics() {
+  awk '
+    function flush() { if (kind != "") print (loc == "" ? "-" : loc) ": " kind ": " msg; kind = "" }
+    { e = index($0, "╭─ ERROR: "); w = index($0, "╭─ WARNING: ") }
+    e || w {
+      flush(); kind = e ? "error" : "warning"; loc = ""; more = 1
+      msg = e ? substr($0, e + length("╭─ ERROR: ")) : substr($0, w + length("╭─ WARNING: ")); next
+    }
+    kind != "" && index($0, "│ → ") { loc = substr($0, index($0, "│ → ") + length("│ → ")); sub(/ \([^)]*\)$/, "", loc); more = 0; next }
+    kind != "" && index($0, "╰─") { flush(); next }
+    kind != "" && more { t = $0; sub(/^[^│]*│[ \t]*/, "", t); if (t != "") msg = msg " " t }
+    END { flush() }
+  ' "$1" | awk -F': (error|warning): ' '{ key = ($1 == "-") ? $0 : $1 } !seen[key]++'
+}
+
+log="build/kb/$name.log"
+mkdir -p build/kb
+# shellcheck disable=SC2086
+./kotlin build $modules $platforms >"$log" 2>&1
+status=$?
+
+found=$(diagnostics "$log")
+errors=$(echo "$found" | grep -c ': error: ')
+warned=$(echo "$found" | grep -c ': warning: ')
+if [ "$status" -eq 0 ]; then
+  outcome="=== BUILD $name: ok, $warned warnings"
+else
+  outcome="=== BUILD $name: FAILED, $errors errors, $warned warnings"
+fi
+details=$(
+  if [ "$status" -ne 0 ]; then
+    echo "$found" | grep ': error: ' | head -30
+    [ "$errors" -gt 30 ] && echo "... $((errors - 30)) more errors"
+    # What failed besides the compiler: a task, the configuration, a missing module.
+    grep -E '^ERROR: ' "$log" | awk '!seen[$0]++' | head -10
+    [ "$errors" -eq 0 ] && ! grep -qE '^ERROR: ' "$log" && tail -20 "$log"
+  fi
+  if [ -n "$warnings" ] && [ "$warned" -gt 0 ]; then
+    echo "$found" | grep ': warning: ' | head -30
+    [ "$warned" -gt 30 ] && echo "... $((warned - 30)) more warnings"
+  fi
+)
+[ -n "$details" ] && printf '%s\n%s\n' "$outcome" "$details"
+# The log is the next step only when a failure names no compiler error.
+[ "$status" -ne 0 ] && [ "$errors" -eq 0 ] && echo "more: $log   (the toolchain's full output)"
+echo "$outcome"
+exit "$status"

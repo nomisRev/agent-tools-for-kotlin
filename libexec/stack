@@ -1,0 +1,166 @@
+#!/bin/sh
+# Start, stop and inspect what a running-app check needs: PostgreSQL, the server, the desktop app.
+#
+#   tack stack up                 PostgreSQL and the server; returns when /ready answers 200
+#   tack stack up desktop         the same plus the desktop app with hot reload; returns when its UI answers
+#   tack stack <command> ...      an application's own command: the executable scripts/stack.d/<command>, run
+#                                    from the project root with PORT set (`tack stack` alone lists them)
+#   tack stack status             what is running: containers, port, health, process groups, UI
+#   tack stack down               stop what `up` started, wait until it is gone, say what is left
+#   tack stack restart server     stop and start one of: server, desktop
+#   tack stack log server         the last 40 lines of server.log (or: desktop, ui, compose)
+#   tack stack log server -g 'ERROR|Exception' [-n 100]
+#                                    the last lines that match a regex (-n lines, -n 0 all); says how many matched
+#
+# AUTH_LIFETIME=PT20S tack stack up desktop starts the server with access tokens that expire
+# after 20 seconds, so a check sees the app refresh its session without waiting the 15 minutes of
+# application.yaml; give it again to `restart server`. application.yaml reads that one
+# setting from the environment (`"$AUTH_LIFETIME:PT15M"`), and the server inherits this script's.
+# A server that is already running is left as it is, with the lifetime it was started with.
+#
+# scripts/project.env says what is the application's own (sourced as sh, every line optional):
+#   ENV_VARIABLE=GAVEL_ENV           exported as `dev` for the server
+#   SERVER_PREPARE='scripts/bundle'  run before the server starts or restarts; a failure stops `up`
+# The server it starts is the development server: with $ENV_VARIABLE=dev it loads application.yaml
+# with application-dev.yaml (the development secret and the local database). Without that variable
+# a server starts as production and wants AUTH_SECRET and DATABASE_* (see ktor-service-lifecycle).
+#
+# Logs and process group ids are in build/run/ (server.log, desktop.log, *.pgid). Each process runs
+# in its own process group, so `down` stops the wrapper and the JVM it started. Stop once: `down`
+# already waits and reports; do not follow it with ps, lsof or docker sweeps.
+
+cd "${TACK_ROOT:?run through tack}" || exit 2
+# shellcheck disable=SC1091
+[ -f scripts/project.env ] && . scripts/project.env
+run=build/run
+port=${PORT:-8080}
+health="http://localhost:$port/ready"
+mkdir -p "$run"
+
+alive() { [ -f "$run/$1.pgid" ] && pgrep -g "$(cat "$run/$1.pgid")" >/dev/null 2>&1; }
+
+launch() { # name, kotlin arguments
+  name=$1; shift
+  if alive "$name"; then echo "$name: already running (group $(cat "$run/$name.pgid"))"; return 0; fi
+  set -m   # job control: the background job becomes its own process group
+  nohup ./kotlin "$@" >"$run/$name.log" 2>&1 </dev/null &
+  echo $! >"$run/$name.pgid"
+  set +m
+}
+
+await() { # name, seconds, command that succeeds when ready
+  name=$1; limit=$2; shift 2; waited=0
+  until "$@" >/dev/null 2>&1; do
+    if ! alive "$name"; then echo "$name: exited before it was ready. Last lines of $run/$name.log:"; tail -15 "$run/$name.log" | cut -c1-300; return 1; fi
+    if [ "$waited" -ge "$limit" ]; then echo "$name: not ready after ${limit}s. Last lines of $run/$name.log:"; tail -15 "$run/$name.log" | cut -c1-300; return 1; fi
+    sleep 1; waited=$((waited + 1))
+  done
+  echo "$name: ready after ${waited}s"
+}
+
+healthy() { [ "$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$health")" = 200 ]; }
+
+up_server() {
+  docker compose up -d --wait >"$run/compose.log" 2>&1 || { echo "postgres: docker compose failed:"; tail -5 "$run/compose.log"; return 1; }
+  echo "postgres: up"
+  if ! alive server && lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+    echo "server: port $port is taken by a process this script did not start:"; lsof -nP -iTCP:"$port" -sTCP:LISTEN | tail -1; return 1
+  fi
+  # A server that is already running keeps the lifetime it was started with.
+  if ! alive server && [ -n "$AUTH_LIFETIME" ]; then echo "server: access tokens live $AUTH_LIFETIME"; fi
+  [ -n "$ENV_VARIABLE" ] && export "$ENV_VARIABLE=dev"   # the development server, not production
+  if ! alive server && [ -n "$SERVER_PREPARE" ]; then
+    # shellcheck disable=SC2086
+    $SERVER_PREPARE >"$run/prepare.log" 2>&1 || { echo "server: $SERVER_PREPARE failed:"; tail -15 "$run/prepare.log" | cut -c1-300; return 1; }
+  fi
+  launch server run -m server --no-compose-hot-reload || return 1   # inherits $ENV_VARIABLE and AUTH_LIFETIME from this script's environment
+  await server 240 healthy
+}
+
+up_desktop() {
+  launch desktop run -m desktop --compose-hot-reload || return 1
+  "$TACK_HOME/bin/tack" ui start >/dev/null || return 1
+  await desktop 300 "$TACK_HOME/bin/tack" ui connected
+}
+
+stop() { # name
+  [ -f "$run/$1.pgid" ] || return 0
+  group=$(cat "$run/$1.pgid")
+  if pgrep -g "$group" >/dev/null 2>&1; then
+    kill -TERM -- "-$group" 2>/dev/null; waited=0
+    while pgrep -g "$group" >/dev/null 2>&1 && [ "$waited" -lt 30 ]; do sleep 1; waited=$((waited + 1)); done
+    if pgrep -g "$group" >/dev/null 2>&1; then kill -KILL -- "-$group" 2>/dev/null; echo "$1: killed after ${waited}s (did not stop on SIGTERM)"
+    else echo "$1: stopped after ${waited}s"; fi
+  fi
+  rm -f "$run/$1.pgid"
+}
+
+status() {
+  containers=$(docker compose ps --format '{{.Service}} {{.Status}}' 2>/dev/null | tr '\n' ';' | sed 's/;$//')
+  echo "postgres: ${containers:-not running}"
+  for name in server desktop ui; do
+    if alive "$name"; then echo "$name: running (group $(cat "$run/$name.pgid"))"; else echo "$name: not running"; fi
+  done
+  listener=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR == 2 { print $1 " pid " $2 }')
+  echo "port $port: ${listener:-free}"
+  code=$(curl -s -o /dev/null -m 2 -w '%{http_code}' "$health" 2>/dev/null)
+  [ "$code" = 000 ] && code="no answer"
+  echo "health: $code"
+}
+
+case "$1" in
+  up)
+    up_server || exit 1
+    case "$2" in desktop|all) up_desktop || exit 1 ;; esac ;;
+  restart)
+    case "$2" in
+      server) stop server; up_server ;;
+      desktop) stop ui; stop desktop; up_desktop ;;
+      *) echo "usage: tack stack restart server|desktop" >&2; exit 2 ;;
+    esac ;;
+  down)
+    stop ui; stop desktop; stop server
+    docker compose down >"$run/compose.log" 2>&1 && echo "postgres: down (its data is gone; seed again after the next up)"
+    status | grep -E '^(port|postgres)' ;;
+  status) status ;;
+  log)
+    name=$2; shift 2 2>/dev/null; regex= lines=40
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -g) regex=$2; shift 2 ;;
+        -n) case "$2" in ""|*[!0-9]*) echo "usage: tack stack log <name> [-g regex] [-n lines]" >&2; exit 2 ;; esac; lines=$2; shift 2 ;;
+        *) echo "usage: tack stack log <name> [-g regex] [-n lines]" >&2; exit 2 ;;
+      esac
+    done
+    case "$name" in
+      server|desktop|compose) file=$run/$name.log ;;
+      ui) file=$run/ui.stderr.log ;;
+      *) echo "usage: tack stack log server|desktop|ui|compose [-g regex] [-n lines]" >&2; exit 2 ;;
+    esac
+    [ -f "$file" ] || { echo "$name: no log at $file (tack stack up first)"; exit 1; }
+    total=$(grep -c '' "$file")
+    if [ -n "$regex" ]; then
+      matched=$(grep -E -- "$regex" "$file"); code=$?
+      [ "$code" -gt 1 ] && { echo "tack stack log: not a valid regex: $regex" >&2; exit 2; }
+      count=$(printf '%s' "$matched" | grep -c '')
+      echo "$name: $count of $total lines match /$regex/ ($file)"
+      [ "$count" -eq 0 ] && exit 1
+    else
+      matched=$(cat "$file"); count=$total
+      echo "$name: $total lines ($file)"
+    fi
+    if [ "$lines" -gt 0 ] && [ "$count" -gt "$lines" ]; then
+      echo "... $((count - lines)) earlier lines left out; -n <lines> for more, -n 0 for all"
+      printf '%s\n' "$matched" | tail -n "$lines" | cut -c1-400
+    else
+      printf '%s\n' "$matched" | cut -c1-400
+    fi ;;
+  *)
+    if [ -n "$1" ] && [ -x "scripts/stack.d/$1" ]; then
+      command=$1; shift
+      PORT=$port exec "scripts/stack.d/$command" "$@"
+    fi
+    sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+    [ -d scripts/stack.d ] && echo "application commands: $(ls scripts/stack.d | tr '\n' ' ')"
+    exit 2 ;;
+esac

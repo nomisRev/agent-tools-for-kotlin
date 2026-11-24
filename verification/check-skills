@@ -1,0 +1,40 @@
+#!/bin/sh
+# Check skill discovery metadata, local Markdown links and the library versions skills were written against.
+root=$(cd "$(dirname "$0")/.." && pwd); cd "$root" || exit 2
+skills=skills
+checks() {
+  for skill in "$skills"/*/SKILL.md; do
+    name=$(basename "$(dirname "$skill")")
+    { [ "$(sed -n 1p "$skill")" = '---' ] && [ "$(sed -n 2p "$skill")" = "name: $name" ] \
+      && sed -n 3p "$skill" | grep -qE '^description: .+' && [ "$(sed -n 4p "$skill")" = '---' ]; } \
+      || echo "$skill: invalid discovery metadata"
+  done
+  { echo AGENTS.md; find "$skills" -name '*.md'; } | while read -r page; do
+    grep -oE '\]\([^)]+\)' "$page" | sed -e 's/^](//' -e 's/)$//' | while read -r target; do
+      case "$target" in *://*|'#'*) continue ;; esac
+      [ -e "$(dirname "$page")/${target%%#*}" ] || echo "$page: broken link ${target%%#*}"
+    done
+  done
+  # Each skill names the library versions it was written against; a moved version makes it stale.
+  catalog=$(sed '/^\[libraries\]/,$d' libs.versions.toml | sed -n -E 's/^([A-Za-z0-9-]+) = "([^"]+)"$/\1 \2/p'
+            sed -n -E 's/^kotlin_cli_version=([^ ]+)$/toolchain \1/p' kotlin)
+  for skill in "$skills"/*/SKILL.md; do
+    name=$(basename "$(dirname "$skill")")
+    stamp=$(sed -n -E 's/^Written against: (.+)\.$/\1/p' "$skill" | head -1)
+    if [ -z "$stamp" ]; then
+      case "$name" in fullstack-delivery|fullstack-kotlin-architecture|intellij-mcp|slice-delegation|workflow-review) ;;
+        *) echo "$skill: no \"Written against: <library> <version>, ...\" line" ;; esac
+      continue
+    fi
+    echo "$stamp" | tr ',' '\n' | sed 's/^ *//' | while read -r library version; do
+      actual=$(echo "$catalog" | awk -v l="$library" '$1 == l { print $2 }')
+      if [ -z "$actual" ]; then echo "$skill: \"$library\" is neither a [versions] key of libs.versions.toml nor \"toolchain\""
+      elif [ "$actual" != "$version" ]; then
+        echo "$skill: written against $library $version, the project uses $actual: re-check the skill with tack dep, correct it, then update the line"
+      fi
+    done
+  done
+}
+errors=$(checks)
+[ -n "$errors" ] && { echo "$errors"; exit 1; }
+echo "$(ls "$skills"/*/SKILL.md | wc -l | tr -d ' ') skills: metadata and local links valid"

@@ -1,0 +1,86 @@
+#!/bin/sh
+# Idempotent session notes and review checkpoints; no network or transcript access. Needs jq.
+#
+#   tack workflow status
+#   tack workflow record --session <id> --note-file <file>      (<id> defaults to $CODEX_THREAD_ID)
+#   tack workflow reviewed --batch <token from status> --report-file <file>
+#   tack workflow --store <dir> ...                             only for isolated tests
+#
+# Every command prints the checkpoint as JSON. Exit code 2 with "workflow: <reason>" on an error.
+
+store=${TACK_ROOT:?run through tack}/.workflow
+fail() { echo "workflow: $1" >&2; exit 2; }
+[ "$1" = --store ] && { store=$2; shift 2; }
+command=$1; [ $# -gt 0 ] && shift
+session=${CODEX_THREAD_ID:-} note= batch= report=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session) session=$2; shift 2 ;;
+    --note-file) note=$2; shift 2 ;;
+    --batch) batch=$2; shift 2 ;;
+    --report-file) report=$2; shift 2 ;;
+    *) fail "unknown argument: $1" ;;
+  esac
+done
+case "$command" in
+  status) ;;
+  record) [ -n "$note" ] || fail "record requires --note-file" ;;
+  reviewed) [ -n "$batch" ] && [ -n "$report" ] || fail "reviewed requires --batch and --report-file" ;;
+  *) fail "usage: tack workflow [--store <dir>] status | record --session <id> --note-file <file> | reviewed --batch <token> --report-file <file>" ;;
+esac
+
+mkdir -p "$store" || fail "cannot create $store"
+# One writer at a time: creating a directory is atomic.
+lock="$store/.lock.d"; tries=0
+until mkdir "$lock" 2>/dev/null; do
+  tries=$((tries + 1))
+  [ "$tries" -gt 600 ] && fail "another run holds $lock for over 30 s; remove it if no run is active"
+  sleep 0.05
+done
+trap 'rmdir "$lock" 2>/dev/null' EXIT
+
+now=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
+state='{"sessions":[],"reviews":[]}'
+[ -f "$store/state.json" ] && { state=$(cat "$store/state.json") || fail "cannot read state.json"; }
+text() { # file -> its text without surrounding whitespace, as a JSON string
+  [ -f "$1" ] || fail "no such file: $1"
+  value=$(jq -Rs 'sub("^\\s+"; "") | sub("\\s+$"; "")' "$1") || fail "cannot read $1"
+  [ "$value" != '""' ] || fail "note/report file must not be empty"
+  printf '%s\n' "$value"
+}
+write() { # path, content
+  mkdir -p "$(dirname "$1")" && printf '%s\n' "$2" >"$1.$$.tmp" && mv "$1.$$.tmp" "$1" || fail "cannot write $1"
+}
+# The checkpoint: the first review_every sessions that no review covers, and a token for exactly them.
+checkpoint() {
+  [ -f "$store/config.json" ] || fail "missing $store/config.json"
+  interval=$(jq -e '.review_every | select(type == "number" and . >= 1 and . == floor)' "$store/config.json" 2>/dev/null) \
+    || fail "review_every must be a positive integer"
+  pending=$(printf '%s\n' "$state" | jq -c '[.reviews[].sessions[]] as $done | [.sessions[] | select(.id as $id | $done | index($id) | not)]')
+  due=$(printf '%s\n' "$pending" | jq --argjson n "$interval" 'length >= $n')
+  token=null
+  [ "$due" = true ] && token="\"$(printf '%s\n' "$pending" | jq -cS --argjson n "$interval" '.[:$n]' | shasum -a 256 | cut -c1-20)\""
+  printf '%s\n' "$state" | jq --argjson n "$interval" --argjson pending "$pending" --argjson due "$due" --argjson token "$token" \
+    '{review_every: $n, recorded_sessions: (.sessions | length), pending_sessions: ($pending | length), review_due: $due, batch: $token, sessions: $pending[:$n]}'
+}
+
+if [ "$command" = record ]; then
+  [ -n "$(echo "$session" | tr -d '[:space:]')" ] || fail "supply a stable conversation ID with --session (or CODEX_THREAD_ID)"
+  body=$(text "$note") || exit 2
+  state=$(printf '%s\n' "$state" | jq --arg id "$session" --argjson note "$body" --arg now "$now" '
+    if any(.sessions[]; .id == $id)
+    then .sessions |= map(if .id == $id and .note != $note then .note = $note | .updated_at = $now else . end)
+    else .sessions += [{id: $id, recorded_at: $now, note: $note}] end') || fail "state.json is not valid"
+fi
+status=$(checkpoint) || exit 2
+if [ "$command" = reviewed ]; then
+  # Never clear pending work for a report built from stale notes.
+  [ "$(printf '%s\n' "$status" | jq -r '.review_due')" = true ] && [ "$(printf '%s\n' "$status" | jq -r '.batch')" = "$batch" ] \
+    || fail "checkpoint is not due or changed; read status and review the current batch"
+  body=$(text "$report") || exit 2
+  write "$store/reviews/$batch.md" "$(printf '%s\n' "$body" | jq -r .)"
+  state=$(printf '%s\n' "$state" | jq --arg batch "$batch" --arg now "$now" --argjson status "$status" \
+    '.reviews += [{batch: $batch, reviewed_at: $now, report: "reviews/\($batch).md", sessions: [$status.sessions[].id], evidence: $status.sessions}]')
+fi
+[ "$command" != status ] && write "$store/state.json" "$(printf '%s\n' "$state" | jq .)"
+checkpoint

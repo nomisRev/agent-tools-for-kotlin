@@ -1,0 +1,729 @@
+#!/usr/bin/env python3
+"""Measure the development workflow from local agent transcripts; read-only, offline.
+
+  tack workflow-metrics snapshot [--from <rev|time>] [--to <rev|time>] [--out <dir>]
+  tack workflow-metrics compare <baseline dir> <snapshot dir> [--kind <kind>]
+
+snapshot reads the Claude Code transcripts of this repository (~/.claude/projects/<repo path>/,
+subagents included) and the Codex rollouts whose cwd is this repository (~/.codex/sessions/), plus
+.workflow/state.json and git. It writes a sanitized, write-once snapshot (default
+~/Developer/workflow-baseline/<date>-<head>/): no prompts, messages, source, or command arguments.
+compare prints, per kind of slice, the medians of both snapshots side by side.
+
+Definitions, known gaps and the procedure: .workflow/MEASUREMENT.md.
+Overrides for tests: --repo, --claude-dir, --codex-dir.
+"""
+import argparse, glob, json, os, re, subprocess, sys, tempfile
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+
+# ------------------------------------------------------------------ prices (estimates only; tokens are the measure)
+PRICES = {  # USD per million tokens
+    "anthropic": {"source": "claude-api skill model table, cached 2026-11-03 (Anthropic API list prices)",
+                  "models": {"claude-fable-5-2": {"in": 8, "read": 0.20, "w5m": 10, "w1h": 16, "out": 40},
+                             "claude-opus-5-5": {"in": 4, "read": 0.20, "w5m": 5, "w1h": 8, "out": 20},
+                             "claude-sonnet-5-5": {"in": 2, "read": 0.10, "w5m": 2.5, "w1h": 4, "out": 10}}},
+    "openai": {"source": "OpenAI API pricing, Standard tier, prices retrieved 2026-11-16 (supplied by the user)",
+               "models": {"gpt-6.1-sol": {"in": 2.00, "read": 0.10, "out": 10.00},
+                          "gpt-6-astra": {"in": 10.00, "read": 1.00, "out": 50.00}},
+               "long_context": {"above_input_tokens": 272000, "input_factor": 2.0, "output_factor": 1.5},
+               "assumptions": ["Standard service tier (the rollouts do not record a tier)",
+                               "no cache-write charge: rollouts report cached input only, so the estimate is a lower bound"]},
+    "label": "estimated API-equivalent cost; not subscription spending",
+}
+
+RECORD_GRACE = 60  # seconds after a record call in which its slice's commit may follow
+
+# ------------------------------------------------------------------ small helpers
+def iso(t):
+    """Any timestamp -> 'YYYY-MM-DDTHH:MM:SSZ' (UTC), or None."""
+    if not t: return None
+    try:
+        d = datetime.fromisoformat(t.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None: d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def plus(t, seconds):
+    return (datetime.strptime(t, "%Y-%m-%dT%H:%M:%SZ") + timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def seconds_between(a, b):
+    f = lambda s: datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ")
+    return (f(b) - f(a)).total_seconds()
+
+def size(x):
+    """UTF-8 bytes of a tool result; images count 0."""
+    if x is None: return 0
+    if isinstance(x, str): return len(x.encode())
+    if isinstance(x, list):
+        n = 0
+        for b in x:
+            if isinstance(b, dict):
+                if b.get("type") == "text": n += len(b.get("text", "").encode())
+                elif b.get("type") != "image": n += len(json.dumps(b).encode())
+            else: n += len(str(b).encode())
+        return n
+    return len(json.dumps(x).encode())
+
+def median(xs):
+    xs = sorted(x for x in xs if x is not None)
+    if not xs: return None
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+def pct(xs, q):
+    xs = sorted(x for x in xs if x is not None)
+    return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))] if xs else None
+
+def git(repo, *args):
+    p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return p.stdout if p.returncode == 0 else ""
+
+# ------------------------------------------------------------------ shell commands -> operation names (no arguments)
+SAFE_OP = re.compile(r"^(?:[A-Za-z][A-Za-z0-9_.-]{0,30}|scripts/[a-z-]+|verification/[a-z-]+)(?: [a-z][a-z0-9-]{0,24})?$")
+NOT_OPS = {"cd", "export", "echo", "printf", "true", "set", "sleep", "for", "do", "done", "then", "else", "fi", "if", "while", "local"}
+WITH_SUB = ("tack", "ide", "ij", "git", "gh", "docker", "kotlin", "android", "adb", "dep")
+FILTERS = {"grep", "head", "tail", "sed", "awk", "cut", "sort", "uniq", "wc", "jq", "tr", "xargs", "column"}
+
+def strip_bodies(cmd):
+    """Drop heredoc bodies and quoted strings, so no file content, message or argument text is parsed."""
+    cmd = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", " <<HEREDOC", cmd, flags=re.S)
+    cmd = re.sub(r"'[^']*'", "''", cmd)
+    return re.sub(r'"(?:[^"\\]|\\.)*"', '""', cmd)
+
+def shell_ops(cmd, repo):
+    """The operations of one shell command, in order: ['tack build', 'grep'] for `tack build server | grep x`."""
+    ops = []
+    for seg in re.split(r"&&|\|\||;|\n|\|", strip_bodies(cmd)):
+        toks = seg.strip().split()
+        while toks and re.match(r"^[A-Z_][A-Z0-9_]*=", toks[0]): toks = toks[1:]
+        if not toks or toks[0] in NOT_OPS: continue
+        base = toks[0].lstrip("(")
+        base = base[2:] if base.startswith("./") else base
+        if base.startswith(repo + "/"): base = base[len(repo) + 1:]
+        sub = toks[1] if len(toks) > 1 and re.match(r"^[a-z][a-z0-9-]*$", toks[1]) else None
+        if base in WITH_SUB or base.startswith(("scripts/", "verification/")):
+            op = f"{base} {sub}" if sub else base
+        elif base in ("kb", "tb"):
+            op = base
+        else:
+            op = base.split("/")[-1]
+        ops.append(op if SAFE_OP.match(op) else "<unparsed>")
+    return ops
+
+SED_RE = re.compile(r"sed\s+-n\s+'?(\d+)(?:,(\d+))?p'?\s+([^\s|;&]+)")
+CAT_RE = re.compile(r"(?:^|[;&|]\s*)(?:cat|head|tail|nl)\s+(?:-\S+\s+)*([^\s|;&<>]+)")
+SKILL_PATH = re.compile(r"^\.agents/skills/([^/]+)/(SKILL\.md|references/[^/]+\.md)$")
+
+def relpath(p, repo):
+    if not isinstance(p, str): return None
+    if p.startswith(repo + "/"): return p[len(repo) + 1:]
+    if p.startswith("./"): return p[2:]
+    return "<external>" if p.startswith(("/", "~", "$")) else p
+
+def shell_reads(cmd, repo):
+    """File reads by sed -n ranges and cat/head/tail, as repo-relative paths with ranges."""
+    cmd = re.sub(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", " ", cmd, flags=re.S)
+    reads = []
+    for m in SED_RE.finditer(cmd):
+        if re.match(r"^[A-Za-z0-9_./~@-]+$", m.group(3)):
+            reads.append({"path": relpath(m.group(3), repo), "from": int(m.group(1)), "to": int(m.group(2) or m.group(1)), "via": "sed"})
+    for m in CAT_RE.finditer(cmd):
+        p = m.group(1)
+        if "." in p and not p.startswith("-") and re.match(r"^[A-Za-z0-9_./~@-]+$", p):
+            reads.append({"path": relpath(p, repo), "from": None, "to": None, "via": "cat/head/tail"})
+    return reads
+
+def skill_of(path):
+    path = path or ""
+    i = path.find(".agents/skills/")
+    if i > 0: path = path[i:]
+    m = SKILL_PATH.match(path)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
+RECORD_RE = re.compile(r"(?:scripts/workflow|tack\s+workflow)\s+record\b")
+SESSION_RE = re.compile(r"--session[= ]+['\"]?([A-Za-z0-9._-]+)")
+JS_CMD_RE = re.compile(r"exec_command\(\s*\{\s*[\"']?cmd[\"']?\s*:\s*\"((?:[^\"\\]|\\.)*)\"")
+
+# ------------------------------------------------------------------ the transcripts
+class Export:
+    def __init__(self, repo):
+        self.repo = repo
+        self.requests = {}       # request id -> record
+        self.tools = {}          # tool call id -> record
+        self.agents = {}         # agent key -> record
+        self.records = []        # tack workflow record calls
+        self.compactions = []
+        self.dedup = Counter()
+
+    def tool_record(self, tid, rid, agent, vendor, name, t, input_bytes):
+        tr = {"id": tid, "request": rid, "agent": agent, "vendor": vendor, "tool": name, "ops": [], "commands": 0,
+              "call_ts": t, "result_ts": None, "wall_s": None, "status": "no_result", "result_bytes": None,
+              "input_bytes": input_bytes, "reads": [], "skills": []}
+        self.tools[tid] = tr
+        return tr
+
+    def add_shell(self, tr, cmd, agent, t):
+        tr["ops"] += shell_ops(cmd, self.repo)
+        tr["commands"] += 1
+        tr["reads"] += shell_reads(cmd, self.repo)
+        tr["skills"] = [s for s in (skill_of(r["path"]) for r in tr["reads"]) if s]
+        if RECORD_RE.search(cmd):
+            m = SESSION_RE.search(cmd)
+            self.records.append({"agent": agent, "ts": t, "slice": m.group(1) if m else None, "tool": tr["id"]})
+
+    # -- Claude Code
+    def load_claude(self, path, session, agent_id, meta):
+        key = session if agent_id is None else f"{session}/{agent_id}"
+        info = self.agents.setdefault(key, {"agent": key, "vendor": "anthropic", "session": session,
+                                            "kind": "main" if agent_id is None else "subagent", "meta": meta or {},
+                                            "first_ts": None, "last_ts": None})
+        with open(path) as fh:
+            for line in fh:
+                try: r = json.loads(line)
+                except ValueError: continue
+                t = iso(r.get("timestamp"))
+                if t:
+                    info["first_ts"] = min(info["first_ts"] or t, t); info["last_ts"] = max(info["last_ts"] or t, t)
+                typ = r.get("type")
+                if typ == "system" and r.get("subtype") == "compact_boundary":
+                    cm = r.get("compactMetadata") or {}
+                    self.compactions.append({"agent": key, "ts": t, "pre_tokens": cm.get("preTokens")})
+                elif typ == "assistant":
+                    self.claude_assistant(r, key, t)
+                elif typ == "user":
+                    self.claude_results(r, key, t)
+
+    def claude_assistant(self, r, key, t):
+        m = r.get("message") or {}
+        rid = r.get("requestId") or m.get("id")
+        rec = self.requests.get(rid)
+        if rec is None:
+            rec = self.requests[rid] = {"id": rid, "vendor": "anthropic", "agent": key, "model": m.get("model"),
+                                        "first_ts": t, "usage": None}
+        elif rec["agent"] != key:   # the same request copied into another transcript (a resume): counted once
+            self.dedup["claude_request_in_other_transcript"] += 1
+            return
+        else:                        # one transcript line per content block, each repeating the usage
+            self.dedup["claude_usage_repeated_per_content_block"] += 1
+        u = m.get("usage") or {}
+        if u:
+            cc = u.get("cache_creation") or {}
+            nu = {"input": u.get("input_tokens"), "cache_read": u.get("cache_read_input_tokens"),
+                  "cache_write": u.get("cache_creation_input_tokens"), "output": u.get("output_tokens"),
+                  "cache_write_5m": cc.get("ephemeral_5m_input_tokens"), "cache_write_1h": cc.get("ephemeral_1h_input_tokens")}
+            if rec["usage"] is None or (nu["output"] or 0) >= (rec["usage"]["output"] or 0):
+                rec["usage"] = nu   # the last block carries the final output count
+        for b in m.get("content") or []:
+            if not (isinstance(b, dict) and b.get("type") == "tool_use"): continue
+            tid = b.get("id")
+            if tid in self.tools:
+                self.dedup["claude_tool_use_repeated"] += 1; continue
+            inp = b.get("input") or {}
+            name = b.get("name")
+            tr = self.tool_record(tid, rid, key, "anthropic", name, t, size(json.dumps(inp)))
+            if name == "Bash":
+                self.add_shell(tr, inp.get("command", ""), key, t)
+            elif name == "Read":
+                p = relpath(inp.get("file_path"), self.repo); off, lim = inp.get("offset"), inp.get("limit")
+                tr["reads"] = [{"path": p, "from": off, "to": (off or 1) + lim - 1 if lim else None, "via": "Read"}]
+                tr["skills"] = [s for s in [skill_of(p)] if s]
+                tr["ops"] = ["Read"]
+            elif name == "Skill":
+                tr["skills"] = [f"{inp.get('skill')}/<Skill tool>"]; tr["ops"] = ["Skill"]
+            elif name in ("Agent", "Task"):
+                tr["ops"] = ["Agent"]
+                tr["spawn"] = {"subagent_type": inp.get("subagent_type"), "model": inp.get("model"),
+                               "description": (inp.get("description") or "")[:80], "brief_bytes": size(inp.get("prompt"))}
+            elif name and name.startswith("mcp__"):
+                tr["ops"] = ["mcp:" + name.split("__")[1]]
+            else:
+                tr["ops"] = [name]
+
+    def claude_results(self, r, key, t):
+        c = (r.get("message") or {}).get("content")
+        if not isinstance(c, list): return
+        tur = r.get("toolUseResult")
+        for b in c:
+            if not (isinstance(b, dict) and b.get("type") == "tool_result"): continue
+            tr = self.tools.get(b.get("tool_use_id"))
+            if tr is None or tr["agent"] != key: continue
+            if tr["result_ts"] is not None:
+                self.dedup["claude_tool_result_repeated"] += 1; continue
+            tr["result_ts"] = t
+            tr["status"] = "error" if b.get("is_error") else "ok"
+            text = json.dumps(b.get("content"))
+            if "user doesn't want" in text[:400] or "Permission" in text[:200]: tr["status"] = "denied"
+            tr["result_bytes"] = size(b.get("content"))
+            if tr["call_ts"] and t: tr["wall_s"] = seconds_between(tr["call_ts"], t)
+            if isinstance(tur, dict) and "agentId" in tur and "spawn" in tr:
+                tr["spawn"]["agent_id"] = tur.get("agentId")
+
+    # -- Codex
+    def load_codex(self, path):
+        key = None; model = None; last_total = None; n = 0
+        pending = {}
+        with open(path) as fh:
+            for line in fh:
+                try: r = json.loads(line)
+                except ValueError: continue
+                t = iso(r.get("timestamp")); p = r.get("payload") or {}
+                if r.get("type") == "session_meta":
+                    if p.get("cwd") != self.repo: return
+                    src = p.get("source"); sub = isinstance(src, dict) and "subagent" in src
+                    key = p.get("id")
+                    role = None
+                    if sub:
+                        s = src.get("subagent")
+                        role = s.get("other") if isinstance(s, dict) and "other" in s else (json.dumps(s)[:60])
+                    self.agents[key] = {"agent": key, "vendor": "openai", "session": key, "kind": "subagent" if sub else "main",
+                                        "meta": {"agentType": role, "source": src if isinstance(src, str) else None},
+                                        "first_ts": t, "last_ts": t}
+                    continue
+                if key is None: continue
+                if t: self.agents[key]["last_ts"] = max(self.agents[key]["last_ts"] or t, t)
+                if r.get("type") == "turn_context":
+                    model = p.get("model") or model
+                if p.get("type") == "token_count" and p.get("info"):
+                    total = p["info"].get("total_token_usage")
+                    if total == last_total:   # the same totals reported again: no new request
+                        self.dedup["codex_token_count_repeated"] += 1; continue
+                    last_total = total; n += 1
+                    lu = p["info"].get("last_token_usage") or {}
+                    rid = f"codex:{key}:{n}"
+                    self.requests[rid] = {"id": rid, "vendor": "openai", "agent": key, "model": model, "first_ts": t,
+                                          "usage": {"input": lu.get("input_tokens"), "cached_input": lu.get("cached_input_tokens"),
+                                                    "output": lu.get("output_tokens"), "reasoning": lu.get("reasoning_output_tokens")}}
+                if r.get("type") == "response_item" and p.get("type") in ("function_call", "custom_tool_call", "local_shell_call"):
+                    cid = p.get("call_id") or p.get("id")
+                    name = p.get("name") or p.get("type")
+                    raw = p.get("arguments") or p.get("input") or ""
+                    tr = self.tool_record(f"codex:{cid}", f"codex:{key}:{n + 1}", key, "openai", name, t, size(raw))
+                    commands = []
+                    if isinstance(raw, str) and raw.startswith("{"):
+                        try:
+                            c = json.loads(raw).get("cmd") or json.loads(raw).get("command")
+                            commands = [" ".join(c) if isinstance(c, list) else c] if c else []
+                        except ValueError: pass
+                    elif isinstance(raw, str):   # the exec tool: JavaScript that calls tools.exec_command, often several times
+                        for m in JS_CMD_RE.finditer(raw):
+                            try: commands.append(json.loads('"' + m.group(1) + '"'))
+                            except ValueError: commands.append("<unparsed>")
+                    for cmd in commands: self.add_shell(tr, cmd, key, t)
+                    if not tr["ops"]: tr["ops"] = [name]
+                    pending[cid] = tr
+                if r.get("type") == "response_item" and p.get("type") in ("function_call_output", "custom_tool_call_output"):
+                    tr = pending.get(p.get("call_id"))
+                    if tr and tr["result_ts"] is None:
+                        out = p.get("output")
+                        tr["result_ts"] = t; tr["result_bytes"] = size(out if isinstance(out, (str, list)) else json.dumps(out))
+                        if tr["call_ts"] and t: tr["wall_s"] = seconds_between(tr["call_ts"], t)
+                        s = out if isinstance(out, str) else json.dumps(out)
+                        codes = re.findall(r"(?:Process exited with code|exit_code\"?:\s*)(\d+)", s or "")
+                        tr["status"] = ("error" if any(c != "0" for c in codes) else "ok") if codes else "ok_no_exit_code"
+                if p.get("type") == "context_compacted" or r.get("type") == "compacted":
+                    self.compactions.append({"agent": key, "ts": t, "pre_tokens": None})
+
+# ------------------------------------------------------------------ roles, slices, notes
+def role_of(agent, spawn):
+    """Declared role first (Claude agent type, Codex source); a description guess only for old spawns."""
+    if agent["kind"] == "main": return "orchestrator", "main session"
+    declared = (agent.get("meta") or {}).get("agentType") or (spawn or {}).get("subagent_type")
+    if declared and declared not in ("general-purpose", "claude"): return declared, "declared"
+    d = ((agent.get("meta") or {}).get("description") or (spawn or {}).get("description") or "").lower()
+    for role, rx in (("repair", r"\b(fix|repair|address|correct|apply)"), ("reviewer", r"review"), ("contract", r"contract|\bapi\b"),
+                     ("server", r"server"), ("app", r"\bapp\b|presenter|screen|desktop"),
+                     ("implementer", r"slice|phase|sweep|split|forms|config|implement|build|replace"),
+                     ("research", r"explore|find|search|research|investigat|diagnos")):
+        if re.search(rx, d): return role, "inferred from description"
+    return "other", "inferred from description"
+
+# Roles that build the slice: the declared implementer, and the older spawns guessed by their description.
+BUILDERS = {"implementer", "contract", "server", "app", "repair", "other"}
+
+NOTE_FIELDS = {"kind": r"^Kind:\s*(.+)$", "agents": r"^Agents:\s*(.+)$", "review": r"^Review:\s*(.+)$",
+               "repairs": r"^Repairs:\s*(.+)$", "stop_the_line": r"^Stop-the-line:\s*(.+)$",
+               "checks": r"^Checks[^:]*:\s*(.+)$", "not_run": r"^Not run:\s*(.+)$"}
+
+def parse_note(text):
+    """The fixed lines of a slice note (workflow-review); a missing line stays unknown (None)."""
+    out = {}
+    for k, rx in NOTE_FIELDS.items():
+        m = re.findall(rx, text or "", re.M | re.I)   # the fixed lines end the note: a prose "Review: ..." above them is not one
+        out[k] = m[-1].strip()[:300] if m else None
+    q = {"kind": None, "kind_planned": None, "review_findings": None, "review_fixed": None, "review_major": None,
+         "repairs": None, "stop_the_line": None, "first_pass": None, "structured": out["kind"] is not None}
+    if out["kind"]:
+        q["kind"] = out["kind"].split()[0].strip(",;").lower()
+        m = re.search(r"planned:\s*([A-Za-z-]+)", out["kind"]); q["kind_planned"] = (m.group(1).lower() if m else q["kind"])
+    if out["review"]:
+        m = re.search(r"(\d+)\s+findings?", out["review"]); q["review_findings"] = int(m.group(1)) if m else (0 if re.match(r"(?i)none|0\b", out["review"]) else None)
+        m = re.search(r"fixed\s+(\d+)", out["review"]); q["review_fixed"] = int(m.group(1)) if m else None
+        m = re.search(r"(\d+)\s+(?:major|high|critical)", out["review"]); q["review_major"] = int(m.group(1)) if m else (0 if q["review_findings"] == 0 else None)
+    for k in ("repairs", "stop_the_line"):
+        if out[k]:
+            m = re.match(r"\s*(\d+)", out[k]); q[k] = int(m.group(1)) if m else (0 if re.match(r"(?i)none", out[k]) else None)
+    if q["repairs"] is not None: q["first_pass"] = q["repairs"] == 0
+    q["fields"] = out
+    return q
+
+def commits_of(repo):
+    rows = []
+    for line in git(repo, "log", "--reverse", "--format=%H%x09%cI%x09%s").splitlines():
+        h, t, s = line.split("\t", 2)
+        rows.append({"rev": h[:7], "ts": iso(t), "subject": s})
+    return rows
+
+def files_of(repo, rev):
+    return [f for f in git(repo, "show", "--name-only", "--format=", rev).splitlines() if f]
+
+def periods_of(repo):
+    """The Periods table of .workflow/MEASUREMENT.md: [(name, from)], the only list of tooling changes."""
+    path = os.path.join(repo, ".workflow/MEASUREMENT.md")
+    rows = []
+    for line in (open(path).read().splitlines() if os.path.exists(path) else []):
+        m = re.match(r"^\|\s*(P\d+)\s*\|([^|]*)\|", line)
+        if m:
+            t = re.search(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", m.group(2))
+            rows.append((m.group(1), t.group(0) if t else None))
+    return rows
+
+def period_at(periods, t):
+    name = None
+    for p, start in periods:
+        if t and (start is None or t >= start): name = p
+    return name
+
+REWORK_RE = re.compile(r"(?i)\b(fix|fixes|fixed|repair|correct|revert|restore|regression)\b")
+
+def resolve_time(repo, value):
+    if not value: return None
+    t = iso(value) if re.match(r"^\d{4}-\d{2}-\d{2}", value) else None
+    if t: return t
+    t = git(repo, "log", "-1", "--format=%cI", value).strip()
+    if not t: sys.exit(f"workflow-metrics: not a time or a revision: {value}")
+    return iso(t)
+
+# ------------------------------------------------------------------ snapshot
+def snapshot(a):
+    repo = os.path.abspath(a.repo)
+    claude_dir = a.claude_dir or os.path.expanduser("~/.claude/projects/" + repo.replace("/", "-").replace(".", "-"))
+    codex_dir = a.codex_dir or os.path.expanduser("~/.codex/sessions")
+    head = git(repo, "rev-parse", "--short", "HEAD").strip() or "nohead"
+    out = a.out or os.path.expanduser(f"~/Developer/workflow-baseline/{datetime.now().strftime('%Y-%m-%d')}-{head}")
+    if os.path.exists(out): sys.exit(f"workflow-metrics: {out} exists; a snapshot is written once. Choose another --out.")
+    start, end = resolve_time(repo, a.since), resolve_time(repo, a.until)
+    within = lambda t: t is not None and (start is None or t >= start) and (end is None or t < end)
+
+    x = Export(repo)
+    for f in sorted(glob.glob(os.path.join(claude_dir, "*.jsonl"))):
+        x.load_claude(f, os.path.basename(f)[:-6], None, None)
+    for f in sorted(glob.glob(os.path.join(claude_dir, "*", "subagents", "*.jsonl"))):
+        mp = f[:-6] + ".meta.json"
+        meta = json.load(open(mp)) if os.path.exists(mp) else {}
+        meta = {k: meta.get(k) for k in ("agentType", "description", "toolUseId")}
+        x.load_claude(f, f.split(os.sep)[-3], os.path.basename(f)[:-6].replace("agent-", ""), meta)
+    for f in sorted(glob.glob(os.path.join(codex_dir, "**", "*.jsonl"), recursive=True)):
+        x.load_codex(f)
+
+    # parents and roles
+    spawns = {tr["id"]: tr for tr in x.tools.values() if "spawn" in tr}
+    by_agent_id = {tr["spawn"].get("agent_id"): tr for tr in spawns.values() if tr["spawn"].get("agent_id")}
+    for ag in x.agents.values():
+        sp = None
+        if ag["kind"] == "subagent" and ag["vendor"] == "anthropic":
+            sp = spawns.get(ag["meta"].get("toolUseId")) or by_agent_id.get(ag["agent"].split("/")[-1])
+        ag["parent"] = sp["agent"] if sp else None
+        ag["spawn_ts"] = sp["call_ts"] if sp else None
+        ag["model_requested"] = (sp or {}).get("spawn", {}).get("model")
+        ag["brief_bytes"] = (sp or {}).get("spawn", {}).get("brief_bytes")
+        ag["role"], ag["role_source"] = role_of(ag, (sp or {}).get("spawn"))
+    for ag in x.agents.values():   # a Codex guardian belongs to the main Codex session that started in the same minute
+        if ag["vendor"] == "openai" and ag["kind"] == "subagent":
+            m = [o for o in x.agents.values() if o["vendor"] == "openai" and o["kind"] == "main" and (o["first_ts"] or "")[:16] == (ag["first_ts"] or "")[:16]]
+            ag["parent"] = m[0]["agent"] if m else None
+    def root(key):
+        seen = 0; ag = x.agents.get(key)
+        while ag and ag.get("parent") and seen < 5: ag = x.agents.get(ag["parent"]); seen += 1
+        return ag["agent"] if ag else key
+
+    # slices: a record call ends its slice, capped at the slice's last commit + 15 s. A note is often
+    # recorded just before its commit (record && git commit), so a commit up to RECORD_GRACE s after the
+    # call is the slice's own, unless an earlier slice took it.
+    state = json.load(open(os.path.join(repo, ".workflow/state.json"))) if os.path.exists(os.path.join(repo, ".workflow/state.json")) else {}
+    notes = {s["id"]: s for s in state.get("sessions", [])}
+    for rv in state.get("reviews", []):
+        for e in rv.get("evidence", []): notes.setdefault(e["id"], e)
+    commits = [c for c in commits_of(repo) if not c["subject"].startswith("Workflow:")]
+    segments = defaultdict(list); claimed = {}
+    for rc in sorted(x.records, key=lambda r: r["ts"] or ""):
+        rc = dict(rc); rc["slice"] = rc["slice"] or rc["agent"].split("/")[0]
+        if rc["slice"] not in notes: continue      # a test invocation
+        main = root(rc["agent"]); lst = segments[main]
+        previous = lst[-1]["end"] if lst and lst[-1]["slice"] != rc["slice"] else (lst[-2]["end"] if len(lst) > 1 else (x.agents.get(main) or {}).get("first_ts"))
+        own = [c for c in commits if c["ts"] <= plus(rc["ts"], RECORD_GRACE) and (previous is None or c["ts"] > previous)
+               and claimed.get(c["rev"], rc["slice"]) == rc["slice"]]
+        for c in own: claimed[c["rev"]] = rc["slice"]
+        end_ = min(rc["ts"], plus(own[-1]["ts"], 15)) if own else rc["ts"]
+        if lst and lst[-1]["slice"] == rc["slice"]: lst[-1].update(end=end_, commits=[c["rev"] for c in own])
+        else: lst.append({"slice": rc["slice"], "end": end_, "commits": [c["rev"] for c in own]})
+    def slice_of(main, t):
+        for s in segments.get(main, []):
+            if t and t <= s["end"]: return s["slice"]
+        return main if main in notes else f"unrecorded:{main[:8]}"
+    periods = periods_of(repo)
+    for r in x.requests.values():
+        r["period"] = period_at(periods, r["first_ts"])
+        ag = x.agents.get(r["agent"], {})
+        t = ag.get("spawn_ts") or r["first_ts"] if ag.get("kind") == "subagent" else r["first_ts"]
+        r["slice"] = slice_of(root(r["agent"]), t)
+        r["role"] = ag.get("role"); r["kind"] = ag.get("kind")
+        r["context"] = context(r)
+        r["est_usd"] = est_usd(r)
+    for tr in x.tools.values():
+        rq = x.requests.get(tr["request"])
+        tr["slice"] = rq["slice"] if rq else slice_of(root(tr["agent"]), tr["call_ts"])
+
+    requests = [r for r in x.requests.values() if within(r["first_ts"])]
+    tools = [t for t in x.tools.values() if within(t["call_ts"])]
+    agents_in = {r["agent"] for r in requests} | {t["agent"] for t in tools}
+    agents = [ag for ag in x.agents.values() if ag["agent"] in agents_in]
+
+    # waste patterns per agent, in call order
+    waste = []
+    by_agent = defaultdict(list)
+    for t in tools: by_agent[t["agent"]].append(t)
+    for ag, lst in by_agent.items():
+        lst.sort(key=lambda t: (t["call_ts"] or "", t["id"]))
+        seen = Counter(); run = []
+        def flush():
+            if len(run) >= 3: waste.append({"pattern": "piecemeal_reads_same_file", "agent": ag, "slice": run[0]["slice"], "calls": len(run),
+                                            "bytes": sum(t["result_bytes"] or 0 for t in run)})
+        for i, t in enumerate(lst):
+            ops = [o.split(" ")[0] for o in t["ops"]]
+            for rd in t["reads"]:
+                if rd["path"] and rd["path"] != "<external>":
+                    k = (rd["path"], rd["from"], rd["to"]); seen[k] += 1
+                    if seen[k] > 1: waste.append({"pattern": "same_range_read_again", "agent": ag, "slice": t["slice"], "bytes": t["result_bytes"] or 0, "path": rd["path"]})
+            one = t["reads"][0]["path"] if len(t["reads"]) == 1 else None
+            if one and run and run[-1]["reads"][0]["path"] == one: run.append(t)
+            else: flush(); run = [t] if one else []
+            nxt = lst[i + 1] if i + 1 < len(lst) else None
+            if t["status"] == "error" and nxt and nxt["ops"] == t["ops"]:
+                waste.append({"pattern": "same_call_retried_after_error", "agent": ag, "slice": t["slice"], "bytes": nxt["result_bytes"] or 0})
+            if ops and ops[0] in ("tack", "kb", "tb", "dep", "ij", "ide") and set(ops[1:]) & FILTERS:
+                waste.append({"pattern": "wrapper_output_filtered", "agent": ag, "slice": t["slice"], "op": t["ops"][0], "bytes": t["result_bytes"] or 0})
+            if any(o in ("kotlin build", "kotlin test") for o in t["ops"]):
+                waste.append({"pattern": "toolchain_instead_of_kb_tb", "agent": ag, "slice": t["slice"], "bytes": t["result_bytes"] or 0})
+            if ops and ops[0] in ("grep", "rg", "find"):
+                waste.append({"pattern": "text_search_without_ide", "agent": ag, "slice": t["slice"], "bytes": t["result_bytes"] or 0})
+            if (t["result_bytes"] or 0) > 20000:
+                waste.append({"pattern": "result_over_20kB", "agent": ag, "slice": t["slice"], "op": t["ops"][0] if t["ops"] else t["tool"], "bytes": t["result_bytes"]})
+        flush()
+
+    # operations: a call is counted once; its output and time go to its first operation
+    ops = defaultdict(lambda: {"calls_first": 0, "calls_any": 0, "errors": 0, "bytes": 0, "wall": [], "sizes": []})
+    for t in tools:
+        first = t["ops"][0] if t["ops"] else t["tool"]
+        o = ops[first]; o["calls_first"] += 1; o["errors"] += t["status"] == "error"
+        o["bytes"] += t["result_bytes"] or 0; o["sizes"].append(t["result_bytes"]); o["wall"].append(t["wall_s"])
+        for name in set(t["ops"]) or {t["tool"]}: ops[name]["calls_any"] += 1
+    op_rows = sorted(({"op": k, "calls_first": v["calls_first"], "calls_any": v["calls_any"], "errors": v["errors"],
+                       "result_bytes": v["bytes"], "result_bytes_median": median(v["sizes"]), "result_bytes_p90": pct(v["sizes"], 0.9),
+                       "wall_s_median": median(v["wall"])} for k, v in ops.items()), key=lambda r: -r["result_bytes"])
+
+    # skills
+    skills = defaultdict(lambda: {"reads": 0, "agents": set(), "bytes_known": 0})
+    for t in tools:
+        for s in t["skills"]:
+            k = skills[s]; k["reads"] += 1; k["agents"].add(t["agent"])
+            if len(t["reads"]) <= 1: k["bytes_known"] += t["result_bytes"] or 0
+    skill_rows = sorted(({"file": k, "reads": v["reads"], "agents": len(v["agents"]), "bytes_known": v["bytes_known"]} for k, v in skills.items()), key=lambda r: -r["reads"])
+
+    # agents
+    req_by = defaultdict(list)
+    for r in requests: req_by[r["agent"]].append(r)
+    agent_rows = []
+    for ag in agents:
+        rs = sorted(req_by.get(ag["agent"], []), key=lambda r: r["first_ts"] or "")
+        ts_ = by_agent.get(ag["agent"], [])
+        agent_rows.append({"agent": ag["agent"], "vendor": ag["vendor"], "kind": ag["kind"], "role": ag["role"], "role_source": ag["role_source"],
+                           "parent": ag.get("parent"), "model_requested": ag.get("model_requested"),
+                           "models": dict(Counter(r["model"] for r in rs)), "slice": Counter(r["slice"] for r in rs).most_common(1)[0][0] if rs else None,
+                           "brief_bytes": ag.get("brief_bytes"), "requests": len(rs),
+                           "input_processed": sum(r["context"] or 0 for r in rs), "output": sum((r["usage"] or {}).get("output") or 0 for r in rs),
+                           "context_first": rs[0]["context"] if rs else None, "context_peak": max([r["context"] or 0 for r in rs], default=None),
+                           "context_median": median([r["context"] for r in rs]), "tool_calls": len(ts_),
+                           "tool_result_bytes": sum(t["result_bytes"] or 0 for t in ts_),
+                           "edits": sum(1 for t in ts_ if t["tool"] in ("Edit", "Write", "MultiEdit", "apply_patch")),
+                           "scripted_edits": sum(1 for t in ts_ if {"python3", "perl"} & {o.split(" ")[0] for o in t["ops"]}),
+                           "compactions": sum(1 for c in x.compactions if c["agent"] == ag["agent"] and within(c["ts"])),
+                           "est_usd": round(sum(r["est_usd"] or 0 for r in rs), 2) if any(r["est_usd"] is not None for r in rs) else None})
+
+    # slices, with the note's quality lines and rework from git
+    all_commits = commits_of(repo)
+    seg_by_slice = {s["slice"]: s for lst in segments.values() for s in lst}
+    slice_rows = []
+    groups = defaultdict(list)
+    for r in requests: groups[r["slice"]].append(r)
+    for name, rs in groups.items():
+        ts_ = [t for t in tools if t["slice"] == name]
+        subs = [a for a in agent_rows if a["slice"] == name and a["kind"] == "subagent"]
+        seg = seg_by_slice.get(name, {})
+        quality = parse_note((notes.get(name) or {}).get("note")) if name in notes else parse_note(None)
+        quality.pop("fields", None)
+        rework, window_done = [], False
+        if seg.get("commits"):
+            touched = {f for rev in seg["commits"] for f in files_of(repo, rev)
+                       if not f.startswith((".workflow/", "verification/evidence"))}
+            last = max(c["ts"] for c in all_commits if c["rev"] in seg["commits"])
+            later = [c for c in all_commits if c["ts"] > last and not c["subject"].startswith("Workflow:")]
+            horizon = plus(last, 2 * 86400)
+            window_done = len(later) >= 10 or (all_commits and all_commits[-1]["ts"] >= horizon)
+            for c in later[:10]:
+                if c["ts"] <= horizon and REWORK_RE.search(c["subject"]) and touched & set(files_of(repo, c["rev"])):
+                    rework.append(c["rev"])
+        first = min(r["first_ts"] for r in rs if r["first_ts"]); last_ = max(r["first_ts"] for r in rs if r["first_ts"])
+        slice_rows.append({
+            "slice": name, "status": "recorded" if name in notes else "unrecorded", "period": period_at(periods, first),
+            "first_ts": first, "last_ts": last_, "wall_min": round(seconds_between(first, last_) / 60, 1),
+            "end_boundary": seg.get("end"), "commits": seg.get("commits", []),
+            **{k: quality[k] for k in ("kind", "kind_planned", "structured", "review_findings", "review_major", "review_fixed", "repairs", "stop_the_line", "first_pass")},
+            "rework_commits": rework if window_done else (rework or None), "rework_window_complete": window_done,
+            "requests": len(rs), "input_processed": sum(r["context"] or 0 for r in rs),
+            "output": sum((r["usage"] or {}).get("output") or 0 for r in rs),
+            "requests_without_usage": sum(1 for r in rs if not r["usage"]),
+            "tool_calls": len(ts_), "tool_errors": sum(1 for t in ts_ if t["status"] == "error"),
+            "tool_result_bytes": sum(t["result_bytes"] or 0 for t in ts_),
+            "subagents": len(subs), "subagent_roles": dict(Counter(a["role"] for a in subs)),
+            "implementer_models": dict(Counter(m for a in subs if a["role"] in BUILDERS for m in a["models"])),
+            "subagent_share_input": round(sum(a["input_processed"] for a in subs) / max(1, sum(r["context"] or 0 for r in rs)), 2),
+            "subagent_context_peak_median": median([a["context_peak"] for a in subs]),
+            "orchestrator_context_median": median([r["context"] for r in rs if r["kind"] == "main"]),
+            "skill_reads": sum(len(t["skills"]) for t in ts_),
+            "waste": dict(Counter(w["pattern"] for w in waste if w["slice"] == name)),
+            "est_usd": round(sum(r["est_usd"] or 0 for r in rs), 2) if any(r["est_usd"] is not None for r in rs) else None})
+    slice_rows.sort(key=lambda s: s["first_ts"] or "")
+
+    manifest = {
+        "written_at": iso(datetime.now(timezone.utc).isoformat()), "head": head, "window": {"from": start, "to": end},
+        "sources": {"claude_dir": claude_dir.replace(os.path.expanduser("~"), "~"), "codex_dir": codex_dir.replace(os.path.expanduser("~"), "~"),
+                    "claude_main": sum(1 for g in agents if g["vendor"] == "anthropic" and g["kind"] == "main"),
+                    "claude_subagents": sum(1 for g in agents if g["vendor"] == "anthropic" and g["kind"] == "subagent"),
+                    "codex_rollouts": sum(1 for g in agents if g["vendor"] == "openai"), "notes": len(notes)},
+        "counts": {"requests": len(requests), "tool_calls": len(tools), "slices": len(slice_rows), "agents": len(agents)},
+        "dedup": dict(x.dedup), "prices": PRICES, "periods": [{"period": p, "from": t} for p, t in periods],
+        "definitions": "see .workflow/MEASUREMENT.md in the repository at the head above",
+    }
+    tmp = tempfile.mkdtemp(prefix=".snapshot-", dir=os.path.dirname(os.path.abspath(out)) if os.path.isdir(os.path.dirname(os.path.abspath(out))) else None)
+    def dump(name, rows):
+        with open(os.path.join(tmp, name), "w") as fh:
+            for r in rows: fh.write(json.dumps(r, default=list) + "\n")
+    for r in requests: r.pop("tool_ids", None)
+    dump("requests.jsonl", sorted(requests, key=lambda r: (r["first_ts"] or "", r["id"])))
+    dump("tools.jsonl", sorted(tools, key=lambda t: (t["call_ts"] or "", t["id"])))
+    dump("agents.jsonl", agent_rows); dump("slices.jsonl", slice_rows); dump("ops.jsonl", op_rows)
+    dump("skills.jsonl", skill_rows); dump("waste.jsonl", waste)
+    json.dump(manifest, open(os.path.join(tmp, "manifest.json"), "w"), indent=1, default=list)
+    open(os.path.join(tmp, "summary.md"), "w").write(summary(manifest, slice_rows, op_rows, waste, skill_rows))
+    for f in os.listdir(tmp): os.chmod(os.path.join(tmp, f), 0o444)
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+    os.rename(tmp, out)
+    print(f"snapshot: {out}: {len(slice_rows)} slices, {len(requests)} requests, {len(tools)} tool calls")
+
+def context(r):
+    """All prompt tokens of one request: what the model processed as input."""
+    u = r["usage"]
+    if not u: return None
+    if r["vendor"] == "anthropic":
+        parts = [u.get("input"), u.get("cache_read"), u.get("cache_write")]
+        return None if any(p is None for p in parts) else sum(parts)
+    return u.get("input")   # OpenAI input already includes cached input
+
+def est_usd(r):
+    u = r["usage"]; table = PRICES.get(r["vendor"], {}); p = table.get("models", {}).get(r["model"])
+    if not u or not p: return None
+    if r["vendor"] == "anthropic":
+        return ((u["input"] or 0) * p["in"] + (u["cache_read"] or 0) * p["read"] + (u["cache_write_5m"] or 0) * p["w5m"]
+                + (u["cache_write_1h"] or 0) * p["w1h"] + (u["output"] or 0) * p["out"]) / 1e6
+    cached = u.get("cached_input") or 0; total = u.get("input") or 0
+    lc = table["long_context"]; long_ = total > lc["above_input_tokens"]
+    fi, fo = (lc["input_factor"], lc["output_factor"]) if long_ else (1, 1)
+    return ((total - cached) * p["in"] * fi + cached * p["read"] * fi + (u.get("output") or 0) * p["out"] * fo) / 1e6
+
+def fmt(n, unit=""):
+    if n is None: return "unknown"
+    if isinstance(n, float) and not n.is_integer(): return f"{n:,.1f}{unit}"
+    return f"{int(n):,}{unit}"
+
+def summary(m, slices, ops, waste, skills):
+    L = [f"# Workflow snapshot {m['written_at'][:10]} ({m['head']})", "",
+         f"Window {m['window']['from'] or 'start'} to {m['window']['to'] or 'now'}. {m['counts']['slices']} slices, "
+         f"{m['counts']['requests']} model requests, {m['counts']['tool_calls']} tool calls. Definitions: .workflow/MEASUREMENT.md.", "",
+         "## Slices", "",
+         "| slice | period | kind | input Mtok | output ktok | requests | tool calls | tool output kB | subagents | agent ctx peak (median) | repairs | review findings | rework |",
+         "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"]
+    for s in slices:
+        if s["status"] != "recorded": continue
+        rw = "pending" if s["rework_commits"] is None else (", ".join(s["rework_commits"]) or "none")
+        L.append(f"| {s['slice']} | {s.get('period') or '?'} | {s['kind'] or 'unknown'} | {s['input_processed'] / 1e6:.1f} | {s['output'] / 1e3:.0f} | {s['requests']} | {s['tool_calls']} | "
+                 f"{s['tool_result_bytes'] // 1000} | {s['subagents']} | {fmt(s['subagent_context_peak_median'])} | {fmt(s['repairs'])} | {fmt(s['review_findings'])} | {rw} |")
+    L += ["", "## Tool output by first operation of a call", "", "| op | calls (first) | calls (any position) | output kB | median B | p90 B | errors |", "|---|---:|---:|---:|---:|---:|---:|"]
+    for o in ops[:20]:
+        L.append(f"| {o['op']} | {o['calls_first']} | {o['calls_any']} | {o['result_bytes'] // 1000} | {fmt(o['result_bytes_median'])} | {fmt(o['result_bytes_p90'])} | {o['errors']} |")
+    L += ["", "## Avoidable patterns", "", "| pattern | occurrences | output kB |", "|---|---:|---:|"]
+    agg = defaultdict(lambda: [0, 0])
+    for w in waste: agg[w["pattern"]][0] += 1; agg[w["pattern"]][1] += w.get("bytes") or 0
+    for k, (n, b) in sorted(agg.items(), key=lambda kv: -kv[1][1]): L.append(f"| {k} | {n} | {b // 1000} |")
+    L += ["", "## Skill files read most", "", "| file | reads | agents |", "|---|---:|---:|"]
+    for s in skills[:12]: L.append(f"| {s['file']} | {s['reads']} | {s['agents']} |")
+    L += ["", f"Deduplicated: {json.dumps(m['dedup'])}. Cost figures in slices.jsonl are {PRICES['label']}.", ""]
+    return "\n".join(L)
+
+# ------------------------------------------------------------------ compare
+METRICS = [("input_processed", "input tokens processed"), ("output", "output tokens"), ("requests", "model requests"),
+           ("tool_calls", "tool calls"), ("tool_result_bytes", "tool output bytes"), ("subagent_context_peak_median", "agent context peak"),
+           ("orchestrator_context_median", "orchestrator context"), ("wall_min", "minutes, first to last request")]
+
+def compare(a):
+    def load(d):
+        if not os.path.exists(os.path.join(d, "slices.jsonl")): sys.exit(f"workflow-metrics: no snapshot at {d}")
+        return [json.loads(l) for l in open(os.path.join(d, "slices.jsonl"))]
+    base, new = load(a.baseline), load(a.snapshot)
+    print(f"Medians per slice; recorded slices only. Baseline {a.baseline}, new {a.snapshot}.")
+    kinds = sorted({s.get("kind") or "unknown" for s in base + new if s["status"] == "recorded"})
+    for kind in kinds:
+        if a.kind and kind != a.kind: continue
+        b = [s for s in base if s["status"] == "recorded" and (s.get("kind") or "unknown") == kind]
+        n = [s for s in new if s["status"] == "recorded" and (s.get("kind") or "unknown") == kind]
+        if not n: continue
+        per = lambda xs: ", ".join(f"{k} {v}" for k, v in sorted(Counter(s.get("period") or "?" for s in xs).items()))
+        print(f"\n## kind: {kind} (baseline {len(b)} slices: {per(b) or '-'}; new {len(n)}: {per(n)})\n")
+        print("| measure | baseline | new |\n|---|---:|---:|")
+        for k, label in METRICS:
+            print(f"| {label} | {fmt(median([s.get(k) for s in b]))} | {fmt(median([s.get(k) for s in n]))} |")
+        rate = lambda xs, k: (f"{sum(1 for s in xs if s.get(k)) }/{sum(1 for s in xs if s.get(k) is not None)}" if any(s.get(k) is not None for s in xs) else "unknown")
+        total = lambda xs, k: (fmt(sum(s[k] for s in xs if s.get(k) is not None)) if any(s.get(k) is not None for s in xs) else "unknown")
+        print(f"| first pass (no repair) | {rate(b, 'first_pass')} | {rate(n, 'first_pass')} |")
+        print(f"| repairs, total | {total(b, 'repairs')} | {total(n, 'repairs')} |")
+        print(f"| review findings, total | {total(b, 'review_findings')} | {total(n, 'review_findings')} |")
+        print(f"| stop-the-line, total | {total(b, 'stop_the_line')} | {total(n, 'stop_the_line')} |")
+        rw = lambda xs: (f"{sum(1 for s in xs if s.get('rework_commits'))}/{sum(1 for s in xs if s.get('rework_commits') is not None)}"
+                         if any(s.get("rework_commits") is not None for s in xs) else "unknown")
+        print(f"| slices with rework | {rw(b)} | {rw(n)} |")
+        print(f"| implementer models | {dict(sum((Counter(s.get('implementer_models') or {}) for s in b), Counter()))} | {dict(sum((Counter(s.get('implementer_models') or {}) for s in n), Counter()))} |")
+    print("\nA difference within one kind is a lead, not a result, until both sides have several slices and their quality lines.")
+
+def main():
+    ap = argparse.ArgumentParser(prog="tack workflow-metrics", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("snapshot"); s.add_argument("--from", dest="since"); s.add_argument("--to", dest="until"); s.add_argument("--out")
+    s.add_argument("--repo", default=os.environ.get("TACK_ROOT", os.getcwd()))
+    s.add_argument("--claude-dir"); s.add_argument("--codex-dir")
+    c = sub.add_parser("compare"); c.add_argument("baseline"); c.add_argument("snapshot"); c.add_argument("--kind")
+    a = ap.parse_args()
+    snapshot(a) if a.command == "snapshot" else compare(a)
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,103 @@
+#!/bin/sh
+# Drive the running desktop app from the shell, through the compose-hot-reload MCP server.
+# Chain steps with && in one command; every step waits for its target, so no sleeps are needed.
+#
+#   tack ui tree                      the screen: one line per node, "tag | text | editable text"
+#   tack ui wait <tag or text> [s]    until a node has that test tag or contains that text (default 30 s)
+#   tack ui gone <tag or text> [s]    until no node has it
+#   tack ui click <tag or text>       waits for the node, then clicks it
+#   tack ui type <tag> <text>         waits for the field, then types into it
+#   tack ui shot <name>               screenshot to build/run/<name>.png
+#   tack ui call <tool> ['{json}']    any other tool: scroll, resize_window, restart, reload, get_logs, ...
+#   tack ui start | stop | connected  the MCP server process (tack stack starts and stops it)
+#
+#   tack ui type email ada@example.com && tack ui type password 'correct horse' \
+#     && tack ui click submit && tack ui wait 'Signed in as ada' && tack ui tree
+#
+# A failed wait prints the tree it saw and exits 1, which stops the chain. A tool that answers with
+# an error (a JSON-RPC error or an MCP tool error) prints "ui: <tool>: <message>" and exits 1: a step
+# reports "ok" only when the server accepted it. Needs jq.
+
+cd "${TACK_ROOT:?run through tack}" || exit 2
+run=build/run
+requests=$run/ui.requests responses=$run/ui.responses
+mkdir -p "$run"
+none='{}'
+
+alive() { [ -f "$run/ui.pgid" ] && pgrep -g "$(cat "$run/ui.pgid")" >/dev/null 2>&1; }
+
+rpc() { # method, params json, seconds -> the result object
+  # Unique per request: the second, this process and a counter. Without the counter, two requests of one
+  # command in the same second shared an id, and a click read the answer of the tree read before it.
+  sequence=$(($(cat "$run/ui.seq.$$" 2>/dev/null || echo 0) + 1)); echo "$sequence" >"$run/ui.seq.$$"   # a file: rpc runs in $( )
+  id=$(( $(date +%s) % 100000 * 1000000000 + $$ % 100000 * 10000 + sequence % 10000 ))
+  printf '{"jsonrpc":"2.0","id":%s,"method":"%s","params":%s}\n' "$id" "$1" "$2" >>"$requests"
+  tries=$((${3:-60} * 5))
+  while [ "$tries" -gt 0 ]; do
+    answer=$(grep '^{' "$responses" 2>/dev/null | jq -c --argjson id "$id" 'select(.id == $id)' 2>/dev/null | head -1)
+    # printf, not echo: sh's echo turns the \n of a JSON string into a line break, which jq then refuses.
+    [ -n "$answer" ] && { printf '%s\n' "$answer"; return 0; }
+    alive || { echo "the MCP server is not running: tack ui start" >&2; return 1; }
+    sleep 0.2; tries=$((tries - 1))
+  done
+  echo "no answer to $1 within ${3:-60}s" >&2; return 1
+}
+
+call() { # tool, arguments json -> the text content; status 1 and "ui: <tool>: <message>" on stderr when the tool failed
+  answer=$(rpc tools/call "{\"name\":\"$1\",\"arguments\":${2:-$none}}" "${3:-120}") || return 1
+  if printf '%s\n' "$answer" | jq -e 'has("error")' >/dev/null 2>&1; then
+    echo "ui: $1: $(printf '%s\n' "$answer" | jq -r '.error.message // .error')" >&2; return 1
+  fi
+  text=$(printf '%s\n' "$answer" | jq -r '.result.content // [] | map(select(.type == "text") | .text) | join("\n")') \
+    || { echo "ui: $1: an answer that is not JSON-RPC: $(printf '%s' "$answer" | cut -c1-200)" >&2; return 1; }
+  if printf '%s\n' "$answer" | jq -e '.result.isError == true' >/dev/null 2>&1; then echo "ui: $1: ${text:-failed without a message}" >&2; return 1; fi
+  printf '%s\n' "$text"
+}
+
+start() {
+  alive && return 0
+  : >"$requests"; : >"$responses"
+  set -m
+  (tail -n +1 -f "$requests" | ./kotlin compose-hot-reload-mcp-server >>"$responses" 2>>"$run/ui.stderr.log") </dev/null >/dev/null 2>&1 &
+  echo $! >"$run/ui.pgid"
+  set +m
+  rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tack ui","version":"1"}}' 180 >/dev/null || return 1
+  printf '{"jsonrpc":"2.0","method":"notifications/initialized"}\n' >>"$requests"
+  echo "ui: MCP server started"
+}
+
+nodes() { call get_semantic_tree 2>>"$run/ui.last-error" | jq -c '[.. | objects | select(has("id")) | {id, tag: .testTag, text: .text, editable: .editableText}]' 2>/dev/null; }
+show() { jq -r '.[] | select(.tag or .text or .editable) | "\(.tag // "-") | \(.text // "-") | \(.editable // "-")"'; }
+# The first node whose test tag equals the target, otherwise the first whose text contains it.
+pick() { jq -r --arg t "$1" '(map(select(.tag == $t)) + map(select((.text // "" | tostring | contains($t)) or (.editable // "" | tostring | contains($t)))))[0].id // empty'; }
+
+await() { # target, seconds, present|absent -> node id
+  limit=$((${2:-30} * 2)); seen=; : >"$run/ui.last-error"
+  while [ "$limit" -gt 0 ]; do
+    seen=$(nodes); found=$(printf '%s\n' "$seen" | pick "$1")
+    if [ "$3" = absent ]; then [ -z "$found" ] && [ -n "$seen" ] && return 0
+    else [ -n "$found" ] && { echo "$found"; return 0; }; fi
+    sleep 0.5; limit=$((limit - 1))
+  done
+  echo "FAILED: '$1' $([ "$3" = absent ] && echo 'still there' || echo 'not found') after ${2:-30}s. The screen:" >&2
+  printf '%s\n' "$seen" | show >&2
+  [ -s "$run/ui.last-error" ] && { echo "The last error reading the screen:" >&2; tail -1 "$run/ui.last-error" >&2; }
+  return 1
+}
+
+command=$1; [ $# -gt 0 ] && shift
+trap 'rm -f "$run/ui.seq.$$"' EXIT
+case "$command" in
+  start) start ;;
+  stop) alive && kill -TERM -- "-$(cat "$run/ui.pgid")" 2>/dev/null; rm -f "$run/ui.pgid" ;;
+  connected) start >/dev/null && call status | tr -d ' ' | grep -q '"connected":true' ;;
+  tree) start >/dev/null && nodes | show ;;
+  wait) start >/dev/null && await "$1" "$2" present >/dev/null && echo "ok: $1" ;;
+  gone) start >/dev/null && await "$1" "$2" absent && echo "ok: gone $1" ;;
+  click) start >/dev/null && node=$(await "$1" 30 present) && call click "{\"nodeId\":$(echo "$node" | jq -R 'tonumber? // .')}" >/dev/null && echo "ok: click $1" ;;
+  type) start >/dev/null && node=$(await "$1" 30 present) \
+    && call type_text "$(jq -cn --arg n "$node" --arg t "$2" '{nodeId: ($n | tonumber? // $n), text: $t}')" >/dev/null && echo "ok: type $1" ;;
+  shot) start >/dev/null && call take_screenshot "$(jq -cn --arg p "$PWD/$run/$1.png" '{save_to: $p}')" >/dev/null && echo "ok: $run/$1.png" ;;
+  call) start >/dev/null && call "$1" "${2:-$none}" ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
