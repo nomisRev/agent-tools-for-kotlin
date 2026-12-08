@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Pinned ktfmt CLI. Check never writes sources; format preflights every selected file."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.request
+
+HOME = Path(__file__).resolve().parent
+ROOT = Path(os.environ.get("TACK_ROOT") or os.getcwd()).resolve()
+CACHE = Path(os.environ.get("TACK_CACHE") or Path.home() / ".cache/tack")
+
+
+def git_paths(*args):
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), *args], check=True, stdout=subprocess.PIPE
+    )
+    return {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
+
+
+def source_files(paths, changed):
+    # Git's exclusion rules omit build/cache/generated output. Symlinks such as the
+    # verification fixture's copies of skill assets are checked through their real source.
+    candidates = git_paths("ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    if changed:
+        candidates &= (
+            git_paths("diff", "--name-only", "-z")
+            | git_paths("diff", "--cached", "--name-only", "-z")
+            | git_paths("ls-files", "--others", "--exclude-standard", "-z")
+        )
+    selected = []
+    for name in sorted(candidates):
+        file = ROOT / name
+        if file.suffix not in (".kt", ".kts") or not file.is_file():
+            continue
+        if any(part in ("build", ".git") for part in Path(name).parts):
+            continue
+        if any(p.is_symlink() for p in (file, *file.parents)):
+            continue
+        selected.append(file)
+    if not paths:
+        return selected
+    requested = []
+    for name in paths:
+        path = Path(name).absolute()
+        if not path.is_relative_to(ROOT) or path.resolve() != path:
+            raise ValueError(f"path must be inside this checkout without symlinks: {name}")
+        if not path.exists():
+            raise ValueError(f"no such file or directory: {name}")
+        matches = [p for p in selected if p == path or path in p.parents]
+        if not matches:
+            raise ValueError(f"no eligible Kotlin sources: {name}")
+        requested.extend(matches)
+    return sorted(set(requested))
+
+
+def formatter():
+    # The version and its checksum are tack's: every project is formatted by the same ktfmt.
+    version = (HOME / "ktfmt.version").read_text().strip()
+    expected = (HOME / "ktfmt.sha256").read_text().strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", version):
+        raise ValueError("invalid libexec/ktfmt.version")
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("invalid libexec/ktfmt.sha256")
+    cache = CACHE / "ktfmt"
+    jar = cache / f"ktfmt-{version}-with-dependencies.jar"
+
+    def verified(file):
+        with file.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest() == expected
+
+    if jar.exists():
+        if not verified(jar):
+            raise ValueError(f"checksum mismatch: {jar}; remove it and retry")
+        return jar
+    cache.mkdir(parents=True, exist_ok=True)
+    url = f"https://github.com/Kotlin/ktfmt/releases/download/v{version}/{jar.name}"
+    print(f"fmt: downloading ktfmt {version}", file=sys.stderr)
+    # Each invocation downloads into its own file; readers only see verified complete jars.
+    with tempfile.NamedTemporaryFile(dir=cache, suffix=".download", delete=False) as temporary:
+        download = Path(temporary.name)
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, download.open("wb") as out:
+            while chunk := response.read(1024 * 1024):
+                out.write(chunk)
+        if not verified(download):
+            raise ValueError("download checksum mismatch; formatter was not executed")
+        download.replace(jar)
+    finally:
+        download.unlink(missing_ok=True)
+    return jar
+
+
+def run_formatter(jar, files, check):
+    args = ["java", "-jar", str(jar), "--google-style", "--do-not-remove-unused-imports"]
+    if check:
+        args += ["--dry-run", "--set-exit-if-changed"]
+    # Argument files keep a complete checkout below the OS argument-size limit.
+    # ktfmt's format is one argument per line, so reject unrepresentable file names.
+    arguments = [*args[3:], *(str(p) for p in files)]
+    if any("\n" in arg or "\r" in arg for arg in arguments):
+        raise ValueError("ktfmt argument files do not support newline characters in paths")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".args") as argfile:
+        argfile.write("\n".join(arguments) + "\n")
+        argfile.flush()
+        return subprocess.run(args[:3] + ["@" + argfile.name], capture_output=True, text=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("check", "format"))
+    parser.add_argument("--changed", action="store_true", help="staged, unstaged and untracked sources")
+    parser.add_argument("paths", nargs="*", help="files or directories (default: every eligible Kotlin source)")
+    options = parser.parse_intermixed_args(argv)
+    try:
+        files = source_files(options.paths, options.changed)
+        if not files:
+            print("fmt: no Kotlin sources selected")
+            return 0
+        jar = formatter()
+        result = run_formatter(jar, files, check=True)
+        # ktfmt reports drift on stdout and parse errors on stderr; both can exit 1.
+        # A format preflight must refuse parse errors before writing any selected file.
+        if result.returncode not in (0, 1) or result.stderr:
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+            return 2
+        if options.mode == "format":
+            result = run_formatter(jar, files, check=False)
+            if result.returncode:
+                sys.stdout.write(result.stdout)
+                sys.stderr.write(result.stderr)
+                return 2
+            print(f"fmt: formatted {len(files)} Kotlin files")
+            return 0
+        sys.stdout.write(result.stdout)
+        print(f"fmt: checked {len(files)} Kotlin files; " + ("formatting differs" if result.returncode else "clean"))
+        return result.returncode
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+        print(f"fmt: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

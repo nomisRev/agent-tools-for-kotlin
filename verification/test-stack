@@ -1,0 +1,59 @@
+#!/bin/sh
+# tack stack against processes that need no toolchain and no Docker: what `up` starts and in which
+# order, readiness by command, an optional process, restart, a process that exits, and `down`.
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d); trap '"$root/bin/tack" stack down >/dev/null 2>&1; rm -rf "$work"' EXIT
+export TACK_ROOT="$work" PATH="$root/bin:$PATH"; cd "$work" || exit 1
+cases=0
+
+check() { # name, expected exit code, expected text ('' for any), command...
+  name=$1 code=$2 text=$3; shift 3
+  output=$("$@" 2>&1); status=$?
+  [ "$status" -eq "$code" ] || { echo "FAILED $name: exit $status, expected $code"; echo "$output"; exit 1; }
+  [ -z "$text" ] || echo "$output" | grep -qF -- "$text" || { echo "FAILED $name: output lacks '$text'"; echo "$output"; exit 1; }
+  cases=$((cases + 1))
+}
+lacks() { echo "$output" | grep -qF -- "$2" && { echo "FAILED $1: output has '$2'"; echo "$output"; exit 1; }; cases=$((cases + 1)); }
+
+check "no tack.toml: nothing to start" 2 'nothing to start' tack stack up
+
+cat > tack.toml <<'TOML'
+[stack.run.first]
+command = ["sh", "-c", "echo first started with $GREETING; touch first.ready; exec sleep 300"]
+env = { GREETING = "hello" }
+prepare = ["sh", "-c", "echo prepared > prepared"]
+ready = ["test", "-f", "first.ready"]
+
+[stack.run.second]
+optional = true
+after = ["first"]
+command = ["sleep", "300"]
+
+[stack.run.broken]
+optional = true
+command = ["sh", "-c", "echo it broke; exit 3"]
+ready = ["false"]
+TOML
+
+check "up: starts what is not optional" 0 'first: ready after' tack stack up
+lacks "up: leaves the optional process" 'second'
+check "up: prepare ran" 0 'prepared' cat prepared
+check "up: the environment of tack.toml" 0 '1 of 1 lines match' tack stack log first -g 'started with hello'
+check "up again: already running" 0 'first: already running' tack stack up
+check "up <name>: the named process too" 0 'second: ready after' tack stack up second
+check "status: lists each process" 0 'second: running' tack stack status
+before=$(cat build/run/first.pgid)
+check "restart: stops and starts one" 0 'first: stopped' tack stack restart first
+[ "$(cat build/run/first.pgid)" != "$before" ] || { echo "FAILED restart: the same process group"; exit 1; }; cases=$((cases + 1))
+check "restart: an unknown name is usage" 2 'usage: tack stack restart first|second|broken' tack stack restart nothing
+check "up: a process that exits is a failure with its log" 1 'it broke' tack stack up broken
+check "up: an unknown name" 2 'no [stack.run.nothing]' tack stack up nothing
+check "down: stops in reverse order" 0 'second: stopped' tack stack down
+[ ! -f build/run/first.pgid ] && ! pgrep -f 'sleep 300' >/dev/null || { echo "FAILED down: a process is left"; exit 1; }; cases=$((cases + 1))
+
+printf '[stack.run.a]\ncommand = ["true"]\nafter = ["b"]\n[stack.run.b]\ncommand = ["true"]\nafter = ["a"]\n' > tack.toml
+check "a cycle of after" 2 'is a cycle' tack stack up
+printf '[stack.run.a]\ncommand = ["true"]\nports = 1\n' > tack.toml
+check "an unknown setting" 2 'does not know ports' tack stack up
+
+echo "=== STACK: $cases cases passed"

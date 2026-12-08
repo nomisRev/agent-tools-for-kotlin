@@ -1,0 +1,21 @@
+# Which skills belong together. A project selects packs, or single skills, under `skills` in its
+# tack.toml; `tack skills sync` links them into .agents/skills. Every skill is in exactly one pack
+# (verification/check-skills).
+
+testballoon = ["testballoon-tests"]
+arrow = ["arrow-typed-errors"]
+api = ["api-requests-responses", "validated-values"]
+toolchain = ["kotlin-toolchain-project"]
+server = [
+  "fullstack-kotlin-architecture", "domain-use-cases", "ktor-service-lifecycle", "ktor-endpoint-tests",
+  "ktor-jwt-auth", "structured-concurrency", "fullstack-delivery",
+]
+spine = ["spine-endpoints", "spine-routes", "spine-client"]
+exposed-postgres = ["exposed-tables", "exposed-queries", "postgres-migrations", "postgres-testcontainers"]
+compose-html = ["compose-html-ssr"]
+compose-app = [
+  "compose-app-modules", "compose-mvi-presenters", "compose-navigation", "compose-resources-layout",
+  "compose-state-and-recomposition", "compose-testing", "compose-ui-pitfalls", "compose-hot-reload-mcp",
+  "android-cli",
+]
+workflow = ["slice-delegation", "workflow-review", "intellij-mcp"]

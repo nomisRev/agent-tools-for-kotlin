@@ -1,0 +1,1 @@
+../../../skills/ktor-service-lifecycle/assets/Dependencies.kt

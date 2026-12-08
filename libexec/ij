@@ -1,0 +1,152 @@
+#!/bin/sh
+# Ask the running IntelliJ IDEA about the code: it resolves symbols across modules, multiplatform
+# source sets and libraries, which no other tool here does. Needs the IDE running with this
+# project open, curl and jq.
+#
+#   tack ij status                              is the IDE reachable, the project open and indexed
+#   tack ij info <file>:<line>:<name>           what <name> on that line resolves to: signature, docs, where declared
+#   tack ij symbol <name> [-x] [-n limit]       declarations matching <name>; -x also searches libraries and the SDK
+#   tack ij callers <function> [-d depth]       who calls it (call hierarchy); `tack ij calls <function>` for what it calls
+#   tack ij problems <file>... [-w]             errors the IDE sees in those files, before any build; -w adds warnings
+#   tack ij rename <file> <name> <new name>     rename a symbol and every reference to it
+#   tack ij read '<jar>!/<path>' [from] [to]    lines of a library source that `symbol -x` or `info` pointed at
+#   tack ij call <tool> ['{json}']              any other IDE tool; projectPath is added
+#
+#   tack ij info server/src/gavel/bids/BidRoutes.kt:40:routeWithRaise
+#   tack ij callers placeBid && tack ij problems server/src/gavel/bids/Bids.kt server/src/gavel/bids/BidRoutes.kt
+#
+# The port is IJ_MCP_PORT, otherwise the first of 64342-64351 that answers as IntelliJ.
+# Exit status: 0 an answer, 1 a lookup that found nothing (or problems found), 2 the IDE failed:
+# no answer, a JSON-RPC error or a tool error, printed as "ij: ..." on stderr.
+
+cd "${TACK_ROOT:?run through tack}" || exit 2
+root=$PWD
+none='{}'
+fail() { echo "ij: $1" >&2; exit 2; }
+command -v jq >/dev/null || fail "jq is required"
+
+post() { # url, session, body -> the JSON answer (the server may answer as JSON or as an event stream)
+  curl -s -m "${IJ_TIMEOUT:-120}" -X POST "$1" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+    ${2:+-H "Mcp-Session-Id: $2"} -D "$headers" -d "$3" | sed -n -e 's/^data: //p' -e '/^{/p' \
+    | jq -c 'select(has("result") or has("error"))' 2>/dev/null | head -1   # a long call streams progress notifications first: take the answer, not the first line
+}
+connect() {
+  [ -n "$headers" ] && rm -f "$headers" "$headers.n"
+  headers=$(mktemp); trap 'rm -f "$headers" "$headers.n"' EXIT
+  hello='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ij","version":"1"}}}'
+  for port in ${IJ_MCP_PORT:-64342 64343 64344 64345 64346 64347 64348 64349 64350 64351}; do
+    url="http://127.0.0.1:$port/stream"
+    if post "$url" "" "$hello" 2>/dev/null | grep -q 'IntelliJ'; then
+      session=$(grep -i '^mcp-session-id' "$headers" | awk '{print $2}' | tr -d '\r')
+      post "$url" "$session" '{"jsonrpc":"2.0","method":"notifications/initialized"}' >/dev/null
+      return 0
+    fi
+  done
+  fail "IntelliJ's MCP server does not answer on ${IJ_MCP_PORT:-64342-64351}. Start the IDE with this project open (Settings | Tools | MCP Server), or use tack dep and ide search."
+}
+tool() { # name, arguments json (projectPath is added) -> the text of the answer; status 2 and "ij: ..." on stderr when the IDE failed
+  arguments=$(printf '%s' "${2:-$none}" | jq -c --arg p "$root" '. + {projectPath: $p}') || fail "arguments are not JSON: $2"
+  calls=$(($(cat "$headers.n" 2>/dev/null || echo 1) + 1)); echo "$calls" >"$headers.n"   # a file: tool runs in $( ), a subshell
+  reply=$(post "$url" "$session" "{\"jsonrpc\":\"2.0\",\"id\":$calls,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$arguments}}")
+  [ -n "$reply" ] || { echo "ij: $1: no answer from IntelliJ within ${IJ_TIMEOUT:-120}s" >&2; return 2; }
+  if printf '%s' "$reply" | jq -e 'has("error")' >/dev/null; then
+    echo "ij: $1: $(printf '%s' "$reply" | jq -r '.error.message // .error')" >&2; return 2
+  fi
+  text=$(printf '%s' "$reply" | jq -r '.result.content // [] | map(select(.type == "text") | .text) | join("\n")')
+  if printf '%s' "$reply" | jq -e '.result.isError == true' >/dev/null; then echo "ij: $1: ${text:-failed without a message}" >&2; return 2; fi
+  printf '%s\n' "$text"
+}
+
+# Lines from..to of a project file or of "<jar>!/<path inside>" (paths are relative to the root).
+lines() { # path, from, to
+  case "$1" in
+    *'!/'*) unzip -p "${1%%!/*}" "${1#*!/}" 2>/dev/null | sed -n "$2,$3p" ;;
+    *) sed -n "$2,$3p" "$1" 2>/dev/null ;;
+  esac
+}
+plain() { sed -E 's/\[([^]]*)\]\(psi_element:[^)]*\)/\1/g'; }   # drop the IDE's link markup
+
+command=$1; [ $# -gt 0 ] && shift
+case "$command" in
+  status)
+    connect; answer=$(tool get_project_status) || exit 2
+    if printf '%s' "$answer" | jq -e '.ready' >/dev/null 2>&1; then echo "IntelliJ: ready (port $port)"
+    else echo "IntelliJ: not ready (port $port): $answer"; exit 1; fi ;;
+  info)
+    file=${1%%:*}; rest=${1#*:}; line=${rest%%:*}; name=${rest#*:}
+    [ -f "$file" ] && [ "$line" -gt 0 ] 2>/dev/null && [ "$name" != "$rest" ] || fail "usage: tack ij info <file>:<line>:<name>"
+    column=$(sed -n "${line}p" "$file" | awk -v n="$name" '{ print index($0, n) }')
+    [ "${column:-0}" -gt 0 ] || fail "'$name' is not on line $line of $file: $(sed -n "${line}p" "$file" | cut -c1-120)"
+    connect; answer=$(tool get_symbol_info "$(jq -cn --arg f "$file" --argjson l "$line" --argjson c "$column" '{filePath: $f, line: $l, column: $c}')") || exit 2
+    printf '%s' "$answer" | jq -e . >/dev/null 2>&1 || { printf '%s\n' "$answer"; exit 0; }   # an answer in plain text
+    printf '%s' "$answer" | jq -e '((.documentation // "") != "") or ((.symbolInfo.declarationText // "") != "") or .symbolInfo.declarationFile' >/dev/null \
+      || { echo "nothing resolves at $file:$line:$name"; exit 1; }
+    printf '%s' "$answer" | jq -r '
+      (.symbolInfo // {}) as $s
+      | (if $s.declarationFile then "declared: \($s.declarationFile):\($s.declarationLine // "?")" else empty end),
+        (if (.documentation // "") != "" then .documentation else ($s.declarationText // "nothing resolves at this position") end)' 2>/dev/null \
+      | plain | awk 'NF || previous { print } { previous = NF }' | head -"${IJ_LINES:-45}" ;;
+  symbol)
+    name= external=false limit=20
+    while [ $# -gt 0 ]; do case "$1" in -x) external=true; shift ;; -n) limit=$2; shift 2 ;; *) name=$1; shift ;; esac; done
+    [ -n "$name" ] || fail "usage: tack ij symbol <name> [-x] [-n limit]"
+    connect; answer=$(tool search_symbol "$(jq -cn --arg q "$name" --argjson x "$external" --argjson n "$limit" '{q: $q, include_external: $x, limit: $n}')") || exit 2
+    printf '%s' "$answer" | jq -e '.items | type == "array"' >/dev/null 2>&1 || { echo "ij: search_symbol: not a list of symbols: $(printf '%s' "$answer" | cut -c1-200)" >&2; exit 2; }
+    # The search is fuzzy: keep the hits whose declaration names <name>, and show that line.
+    found=$(printf '%s' "$answer" | jq -r '.items[]? | "\(.filePath)\t\(.startLine)\t\(.endLine)"' | while IFS="$(printf '\t')" read -r path from to; do
+      hit=$(lines "$path" "$from" "$to" | grep -n -m1 -E "(^|[^A-Za-z0-9_])$name([^A-Za-z0-9_]|\$)")
+      [ -n "$hit" ] && echo "$path:$((from + ${hit%%:*} - 1)): $(echo "${hit#*:}" | sed 's/^ *//' | cut -c1-200)"
+    done)
+    if [ -n "$found" ]; then echo "$found"
+    else echo "no declaration named '$name'$([ "$external" = false ] && echo ' in the project; add -x for libraries')"; exit 1; fi
+    if printf '%s' "$answer" | jq -e '.more' >/dev/null 2>&1; then echo "... more matches: raise -n or narrow the name"; fi ;;
+  callers|calls)
+    kind=INCOMING_CALLS; [ "$command" = calls ] && kind=OUTGOING_CALLS
+    name= depth=1
+    while [ $# -gt 0 ]; do case "$1" in -d) depth=$2; shift 2 ;; *) name=$1; shift ;; esac; done
+    [ -n "$name" ] || fail "usage: tack ij $command <function> [-d depth]"
+    case "$name" in *'('*|*.*) ;; *) name="$name(...)" ;; esac   # a bare name: let the IDE match any signature
+    connect; answer=$(tool analyze_calls "$(jq -cn --arg s "$name" --arg k "$kind" --argjson d "$depth" '{symbolFqn: $s, analysisKind: $k, depth: $d}')") || exit 2
+    [ -n "$answer" ] || { echo "no $command found for $name"; exit 1; }
+    printf '%s\n' "$answer" | sed -E 's/, treePath=\[.*\]\]$/]/; s/\[filePath="([^"]*)"\]/  \1/; s/\[([0-9]+ usages), filePath="([^"]*)"\]/  \2 (\1)/' ;;
+  problems)
+    severity=error files=
+    for argument in "$@"; do
+      case "$argument" in -w) severity=warning ;; *) [ -f "$argument" ] || fail "no such file: $argument"; files="$files
+$argument" ;; esac
+    done
+    [ -n "$files" ] || fail "usage: tack ij problems <file>... [-w]"
+    # The IDE answers a large request with nothing at all (seen with 88 files, after about 30 s), and
+    # nothing would read as "no problems". So: ask in batches, and an answer without results is a failure.
+    listed= skipped= rest=$(printf '%s\n' "$files" | sed '/^$/d')
+    while [ -n "$rest" ]; do
+      connect   # a new session per batch: the fourth call in one session gets an empty answer from the IDE (2026.2.4)
+      batch=$(printf '%s\n' "$rest" | head -15); rest=$(printf '%s\n' "$rest" | tail -n +16)
+      answer=$(tool lint_files "$(printf '%s\n' "$batch" | jq -Rn --arg s "$severity" '{files: [inputs], min_severity: $s, timeout: 120000}')") || exit 2
+      printf '%s' "$answer" | jq -e 'has("items")' >/dev/null 2>&1 \
+        || fail "the IDE returned no analysis for: $(printf '%s' "$batch" | tr '\n' ' ')(its answer: ${answer:-nothing}). Is it still indexing? This is not a clean result."
+      skipped="$skipped$(printf '%s' "$answer" | jq -r '(.items[] | select(.timedOut == true or .notAnalyzedReason != null) | "\(.filePath): not analysed (\(.notAnalyzedReason // "timed out"))"), (select(.more == true) | "a batch came back incomplete")')
+"
+      found=$(printf '%s' "$answer" | jq -r --arg s "$severity" '.items[] | .filePath as $f | .problems[]
+        | select($s == "warning" or .severity == "ERROR")
+        | "\($f):\(.line):\(.column): \(.severity | ascii_downcase): \(.description)"')
+      [ -n "$found" ] && listed="$listed$found
+"
+    done
+    listed=$(printf '%s' "$listed" | sed '/^$/d')
+    count=$(printf '%s' "$listed" | grep -c '')
+    echo "=== PROBLEMS: $(printf '%s' "$listed" | grep -c ': error: ') errors$([ "$severity" = warning ] && echo ", $(printf '%s' "$listed" | grep -vc ': error: ') warnings") in $(printf '%s\n' "$files" | sed '/^$/d' | wc -l | tr -d ' ') files (IDE analysis, not a build)"
+    [ "$count" -gt 0 ] && printf '%s\n' "$listed" | head -40
+    [ "$count" -gt 40 ] && echo "... $((count - 40)) more"
+    skipped=$(printf '%s' "$skipped" | sed '/^$/d')
+    [ -n "$skipped" ] && { echo "NOT ANALYSED (so not clean):"; printf '%s\n' "$skipped"; }
+    [ -z "$skipped" ] && ! printf '%s' "$listed" | grep -q ': error: ' ;;
+  rename)
+    [ $# -eq 3 ] && [ -f "$1" ] || fail "usage: tack ij rename <file> <name> <new name>"
+    connect; tool rename_refactoring "$(jq -cn --arg f "$1" --arg s "$2" --arg n "$3" '{pathInProject: $f, symbolName: $s, newName: $n}')" ;;
+  read)
+    [ -n "$1" ] || fail "usage: tack ij read '<jar>!/<path>' [from] [to]"
+    lines "$1" "${2:-1}" "${3:-$((${2:-1} + 79))}" | awk -v n="${2:-1}" '{ printf "%5d  %s\n", n++, $0 }' ;;
+  call) connect; tool "$1" "$2" ;;
+  *) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

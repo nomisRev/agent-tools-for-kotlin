@@ -1,0 +1,55 @@
+import groovy.json.JsonOutput
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.component.ModuleComponentSelector
+import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+
+allprojects {
+    tasks.register('tackResolveKlib') {
+        doLast {
+            def name = project.property('tackKlibConfiguration')
+            def configuration = project.configurations.getByName(name)
+            def targetKey = 'org.jetbrains.kotlin.native.target'
+            def key = configuration.attributes.keySet().find { it.name == targetKey }
+            def target = key == null ? null : configuration.attributes.getAttribute(key)
+            if (target?.toString() != project.property('tackKlibTarget')) {
+                throw new GradleException("${project.path} ${name} requests ${targetKey}=${target}")
+            }
+            def coordinate = project.property('tackKlibDependency')
+            def owners = [] as Set
+            configuration.incoming.resolutionResult.allComponents.each { component ->
+                def id = component.id
+                if (id instanceof ModuleComponentIdentifier && "${id.group}:${id.module}".toString() == coordinate) {
+                    owners.add(id)
+                    component.variants.each { variant ->
+                        variant.externalVariant.ifPresent { owners.add(it.owner) }
+                    }
+                }
+            }
+            def unresolved = configuration.incoming.resolutionResult.allDependencies.find { dependency ->
+                def requested = dependency.requested
+                dependency instanceof UnresolvedDependencyResult && requested instanceof ModuleComponentSelector &&
+                    "${requested.group}:${requested.module}".toString() == coordinate
+            }
+            if (unresolved != null) {
+                throw new GradleException("Cannot resolve ${coordinate} in ${configuration.name}", unresolved.failure)
+            }
+            def view = configuration.incoming.artifactView {
+                lenient true
+                componentFilter { owners.contains(it) }
+            }
+            def matches = view.artifacts.artifacts.findAll { artifact ->
+                artifact.file.name.endsWith('.klib') || new File(artifact.file, 'default/manifest').isFile()
+            }
+            if (matches.empty && !owners.empty && !view.artifacts.failures.empty) {
+                throw new GradleException("Cannot inspect ${coordinate} in ${configuration.name}", view.artifacts.failures.first())
+            }
+            matches.each { artifact ->
+                println 'TACK_KLIB ' + JsonOutput.toJson([
+                    path: artifact.file.absolutePath,
+                    coordinate: artifact.id.componentIdentifier.displayName,
+                    variant: artifact.variant.displayName
+                ])
+            }
+        }
+    }
+}

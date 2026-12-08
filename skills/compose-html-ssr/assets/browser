@@ -1,0 +1,21 @@
+#!/bin/sh
+# Run a browser check against the running application (tack stack up), in headless Chrome.
+#
+#   scripts/browser home             browser-checks/home.mjs against http://localhost:$PORT (default 8080)
+#   scripts/browser                  every check, in name order; stops at the first that fails
+#
+# A check fails on a failed assertion and on any error or warning the page logs to its console.
+# Needs node and an installed Google Chrome; playwright-core is installed into
+# browser-checks/node_modules on the first run (it downloads no browser).
+
+cd "$(dirname "$0")/../browser-checks" || exit 2
+command -v node >/dev/null 2>&1 || { echo "browser: node is not installed" >&2; exit 2; }
+if [ ! -d node_modules/playwright-core ]; then
+  npm install --silent --no-audit --no-fund >/dev/null 2>&1 || { echo "browser: npm install failed in browser-checks/" >&2; exit 2; }
+fi
+base="http://localhost:${PORT:-8080}"
+if [ $# -eq 0 ]; then set -- $(ls ./*.mjs | sed 's|^\./||; s|\.mjs$||' | grep -v '^browser$'); fi
+for check in "$@"; do
+  [ -f "$check.mjs" ] || { echo "browser: no check browser-checks/$check.mjs" >&2; exit 2; }
+  node "$check.mjs" "$base" || { echo "browser: $check FAILED"; exit 1; }
+done

@@ -1,0 +1,7 @@
+# Upstream revisions. A bundled skill installs directly from the Tack checkout.
+
+[kotlin-tooling-kotlin-toolchain-plugin-authoring]
+repository = "https://github.com/Kotlin/kotlin-agent-skills"
+commit = "087f5689c1934135ed58718cdf524525e452b7e9"
+path = "skills/kotlin-tooling-kotlin-toolchain-plugin-authoring"
+bundled = "vendor/kotlin-tooling-kotlin-toolchain-plugin-authoring"

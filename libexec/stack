@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Start, stop and inspect what a running-app check needs. What that is, the project says in tack.toml.
+
+  tack stack up [name...]       the services and every process that is not `optional`; a named
+                                process is started too, after the ones it lists in `after`
+  tack stack down               stop what `up` started, wait until it is gone, say what is left
+  tack stack restart <name>     stop and start one process
+  tack stack status             what is running: containers, process groups, ports, readiness
+  tack stack log <name>         the last 40 lines of build/run/<name>.log (a process, or: services)
+  tack stack log <name> -g 'ERROR|Exception' [-n 100]
+                                the last lines that match a regex (-n lines, -n 0 all); says how many matched
+  tack stack <command> ...      the project's own command: the executable scripts/stack.d/<command>, run
+                                from the project root with PORT set (`tack stack` alone lists them)
+
+tack.toml, at the project root:
+
+  [stack]
+  services = "compose.yaml"                 # docker compose file, started first and waited for
+
+  [stack.run.server]
+  command = ["./kotlin", "run", "-m", "server"]
+  env = { APP_ENV = "dev" }                 # added to this command's environment
+  prepare = ["scripts/bundle"]              # run before each start; a failure stops `up`
+  port = 8080                               # refused when another process listens; PORT overrides it
+  ready = "http://localhost:{port}/ready"   # a URL that answers 200, or a command that succeeds
+  timeout = 240                             # seconds to wait for `ready`
+
+  [stack.run.desktop]
+  optional = true                           # only with `tack stack up desktop`
+  after = ["server"]
+  command = ["./kotlin", "run", "-m", "desktop"]
+  attach = ["tack", "ui", "start"]          # run after the start, before waiting
+  ready = ["tack", "ui", "connected"]
+  detach = ["tack", "ui", "stop"]           # run before the process is stopped
+
+Logs and process group ids are in build/run/ (<name>.log, <name>.pgid). Each process runs in its
+own process group, so `down` stops a wrapper and the JVM it started. Stop once: `down` already
+waits and reports; do not follow it with ps, lsof or docker sweeps.
+"""
+
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.request
+
+ROOT = Path(os.environ.get("TACK_ROOT") or os.getcwd())
+RUN = Path("build/run")
+TACK = str(Path(os.environ.get("TACK_HOME", Path(__file__).resolve().parent.parent)) / "bin/tack")
+
+
+def fail(message, code=2):
+    print(f"tack stack: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def usage(code=2):
+    print(__doc__.strip().split("\n\ntack.toml")[0])
+    commands = Path("scripts/stack.d")
+    if commands.is_dir():
+        print("application commands: " + " ".join(sorted(p.name for p in commands.iterdir())))
+    sys.exit(code)
+
+
+def configuration():
+    file = Path("tack.toml")
+    if not file.is_file():
+        return {}
+    try:
+        with file.open("rb") as source:
+            return tomllib.load(source).get("stack", {})
+    except tomllib.TOMLDecodeError as error:
+        fail(f"tack.toml: {error}")
+
+
+class Process:
+    def __init__(self, name, settings):
+        self.name = name
+        known = {"command", "env", "prepare", "port", "ready", "timeout", "optional", "after", "attach", "detach"}
+        unknown = set(settings) - known
+        if unknown:
+            fail(f"tack.toml: [stack.run.{name}] does not know {', '.join(sorted(unknown))}")
+        self.command = settings.get("command") or fail(f"tack.toml: [stack.run.{name}] needs a command")
+        self.env = {key: str(value) for key, value in settings.get("env", {}).items()}
+        self.prepare = settings.get("prepare")
+        port = settings.get("port")
+        self.port = int(os.environ["PORT"]) if port and os.environ.get("PORT") else port
+        self.ready = settings.get("ready")
+        if isinstance(self.ready, str):
+            self.ready = self.ready.replace("{port}", str(self.port))
+        self.timeout = settings.get("timeout", 240)
+        self.optional = settings.get("optional", False)
+        self.after = settings.get("after", [])
+        self.attach = settings.get("attach")
+        self.detach = settings.get("detach")
+        self.log = RUN / f"{name}.log"
+        self.pgid = RUN / f"{name}.pgid"
+
+    def group(self):
+        try:
+            return int(self.pgid.read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def alive(self):
+        return group_alive(self.group())
+
+    def is_ready(self):
+        if self.ready is None:
+            return True
+        if isinstance(self.ready, str):
+            return answers(self.ready) == 200
+        return quiet(self.ready) == 0
+
+
+def group_alive(group):
+    if group is None:
+        return False
+    return subprocess.run(["pgrep", "-g", str(group)], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def answers(url):
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except (OSError, ValueError):
+        return None
+
+
+def command_line(command):
+    """A command of tack.toml: `tack` is this installation, whatever the PATH says."""
+    return [TACK, *command[1:]] if command[0] == "tack" else command
+
+
+def quiet(command):
+    return subprocess.run(command_line(command), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+
+
+def tail(file, lines=15):
+    try:
+        for line in file.read_text(errors="replace").splitlines()[-lines:]:
+            print(line[:300])
+    except OSError:
+        pass
+
+
+def listener(port):
+    out = subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"], capture_output=True, text=True).stdout
+    rows = out.splitlines()[1:]
+    if not rows:
+        return None
+    fields = rows[0].split()
+    return f"{fields[0]} pid {fields[1]}"
+
+
+def compose(services, *args):
+    return ["docker", "compose", "-f", services, *args]
+
+
+def up_services(services):
+    if not services:
+        return True
+    log = RUN / "services.log"
+    with log.open("w") as out:
+        code = subprocess.run(compose(services, "up", "-d", "--wait"), stdout=out, stderr=subprocess.STDOUT).returncode
+    if code != 0:
+        print("services: docker compose failed:")
+        tail(log, 5)
+        return False
+    print("services: up")
+    return True
+
+
+def start(process):
+    if process.alive():
+        print(f"{process.name}: already running (group {process.group()})")
+    else:
+        if process.port and (taken := listener(process.port)):
+            print(f"{process.name}: port {process.port} is taken by a process this command did not start: {taken}")
+            return False
+        if process.prepare:
+            log = RUN / f"{process.name}.prepare.log"
+            with log.open("w") as out:
+                code = subprocess.run(command_line(process.prepare), stdout=out, stderr=subprocess.STDOUT).returncode
+            if code != 0:
+                print(f"{process.name}: {' '.join(process.prepare)} failed:")
+                tail(log)
+                return False
+        with process.log.open("w") as out:
+            # Its own session: a new process group that outlives this command and is stopped as one.
+            child = subprocess.Popen(
+                command_line(process.command), stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                env={**os.environ, **process.env}, start_new_session=True,
+            )
+        process.pgid.write_text(f"{child.pid}\n")
+        if process.attach and quiet(process.attach) != 0:
+            print(f"{process.name}: {' '.join(process.attach)} failed")
+            return False
+    waited = 0
+    while not process.is_ready():
+        if not process.alive():
+            print(f"{process.name}: exited before it was ready. Last lines of {process.log}:")
+            tail(process.log)
+            return False
+        if waited >= process.timeout:
+            print(f"{process.name}: not ready after {process.timeout}s. Last lines of {process.log}:")
+            tail(process.log)
+            return False
+        time.sleep(1)
+        waited += 1
+    print(f"{process.name}: ready after {waited}s")
+    return True
+
+
+def stop(process):
+    group = process.group()
+    if group is None:
+        return
+    if process.detach:
+        quiet(process.detach)
+    if group_alive(group):
+        os.killpg(group, signal.SIGTERM)
+        waited = 0
+        while group_alive(group) and waited < 30:
+            time.sleep(1)
+            waited += 1
+        if group_alive(group):
+            os.killpg(group, signal.SIGKILL)
+            print(f"{process.name}: killed after {waited}s (did not stop on SIGTERM)")
+        else:
+            print(f"{process.name}: stopped after {waited}s")
+    process.pgid.unlink(missing_ok=True)
+
+
+def ordered(processes, names):
+    """The named processes with what they come after, each once, dependencies first."""
+    order = []
+
+    def visit(name, path=()):
+        if name not in processes:
+            fail(f"no [stack.run.{name}] in tack.toml (it has: {', '.join(processes) or 'none'})")
+        if name in path:
+            fail(f"tack.toml: {' -> '.join((*path, name))} is a cycle of `after`")
+        for earlier in processes[name].after:
+            visit(earlier, (*path, name))
+        if name not in order:
+            order.append(name)
+
+    for name in names:
+        visit(name)
+    return [processes[name] for name in order]
+
+
+def status(services, processes, only=None):
+    lines = []
+    if services:
+        out = subprocess.run(
+            compose(services, "ps", "--format", "{{.Service}} {{.Status}}"), capture_output=True, text=True
+        ).stdout
+        lines.append(("services", "; ".join(out.split("\n")).strip("; ") or "not running"))
+    for process in processes.values():
+        lines.append((process.name, f"running (group {process.group()})" if process.alive() else "not running"))
+        if process.port:
+            lines.append((f"port {process.port}", listener(process.port) or "free"))
+        if isinstance(process.ready, str):
+            lines.append((f"{process.name} ready", str(answers(process.ready) or "no answer")))
+    for key, value in lines:
+        if only is None or key.split()[0] in only:
+            print(f"{key}: {value}")
+
+
+def log(processes, services, args):
+    usage_line = "usage: tack stack log <name> [-g regex] [-n lines]"
+    if not args:
+        fail(usage_line)
+    name, rest, regex, lines = args[0], args[1:], None, 40
+    while rest:
+        if rest[0] == "-g" and len(rest) > 1:
+            regex, rest = rest[1], rest[2:]
+        elif rest[0] == "-n" and len(rest) > 1 and rest[1].isdigit():
+            lines, rest = int(rest[1]), rest[2:]
+        else:
+            fail(usage_line)
+    names = [*processes, *(["services"] if services else [])]
+    file = RUN / f"{name}.log"
+    if not file.is_file() and (other := RUN / f"{name}.stderr.log").is_file():
+        file = other   # a helper that keeps its protocol on stdout logs to stderr only
+    if name not in names and not file.is_file():
+        fail(f"{usage_line}; names: {', '.join(names) or 'none in tack.toml'}")
+    if not file.is_file():
+        print(f"{name}: no log at {file} (tack stack up first)")
+        sys.exit(1)
+    content = file.read_text(errors="replace").splitlines()
+    total = len(content)
+    if regex is not None:
+        try:
+            pattern = re.compile(regex)
+        except re.error:
+            fail(f"log: not a valid regex: {regex}")
+        matched = [line for line in content if pattern.search(line)]
+        print(f"{name}: {len(matched)} of {total} lines match /{regex}/ ({file})")
+        if not matched:
+            sys.exit(1)
+    else:
+        matched = content
+        print(f"{name}: {total} lines ({file})")
+    if lines > 0 and len(matched) > lines:
+        print(f"... {len(matched) - lines} earlier lines left out; -n <lines> for more, -n 0 for all")
+        matched = matched[-lines:]
+    for line in matched:
+        print(line[:400])
+
+
+def main(args):
+    os.chdir(ROOT)
+    RUN.mkdir(parents=True, exist_ok=True)
+    stack = configuration()
+    services = stack.get("services")
+    processes = {name: Process(name, settings) for name, settings in stack.get("run", {}).items()}
+    verb = args[0] if args else None
+
+    if verb == "up":
+        names = [name for name, process in processes.items() if not process.optional]
+        names += list(processes) if args[1:] == ["all"] else args[1:]
+        chosen = ordered(processes, names)
+        if not services and not chosen:
+            fail("nothing to start: tack.toml has no [stack] services and no [stack.run.<name>]")
+        if not up_services(services):
+            sys.exit(1)
+        for process in chosen:
+            if not start(process):
+                sys.exit(1)
+    elif verb == "restart":
+        if len(args) != 2 or args[1] not in processes:
+            fail(f"usage: tack stack restart {'|'.join(processes) or '<name>'}")
+        stop(processes[args[1]])
+        if not start(processes[args[1]]):
+            sys.exit(1)
+    elif verb == "down":
+        for process in reversed(ordered(processes, list(processes))):
+            stop(process)
+        if services:
+            with (RUN / "services.log").open("w") as out:
+                code = subprocess.run(compose(services, "down"), stdout=out, stderr=subprocess.STDOUT).returncode
+            if code == 0:
+                print("services: down (their data is gone; seed again after the next up)")
+        status(services, processes, only={"services", "port"})
+    elif verb == "status":
+        status(services, processes)
+    elif verb == "log":
+        log(processes, services, args[1:])
+    else:
+        command = Path("scripts/stack.d") / verb if verb else None
+        if command and command.is_file() and os.access(command, os.X_OK):
+            port = next((process.port for process in processes.values() if process.port), None)
+            environment = {**os.environ, **({"PORT": str(port)} if port else {})}
+            os.execve(command, [str(command), *args[1:]], environment)
+        usage(0 if verb in ("-h", "--help") else 2)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,105 @@
+#!/bin/sh
+# tack build and tack test in a Gradle project, against a gradlew that prints fixed output and
+# writes fixed XML reports. No Gradle, JDK or network is needed. What is checked: which tasks and
+# filters Gradle is asked for, and that the outcome lines are those of the Kotlin Toolchain backend.
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+export TACK_ROOT="$work" PATH="$root/bin:$PATH"; cd "$work" || exit 1
+cases=0
+
+check() { # name, expected exit code, expected text ('' for any), command...
+  name=$1 code=$2 text=$3; shift 3
+  output=$("$@" 2>&1); status=$?
+  [ "$status" -eq "$code" ] || { echo "FAILED $name: exit $status, expected $code"; echo "$output"; exit 1; }
+  [ -z "$text" ] || echo "$output" | grep -qF -- "$text" || { echo "FAILED $name: output lacks '$text'"; echo "$output"; exit 1; }
+  cases=$((cases + 1))
+}
+asked() { # name, text the last gradlew call must hold
+  grep -qF -- "$2" asked || { echo "FAILED $1: gradlew was asked: $(cat asked)"; exit 1; }
+  cases=$((cases + 1))
+}
+
+printf 'rootProject.name = "fixture"\ninclude(":server", ":app:shared")\n// include(":gone")\nincludeBuild("other")\n' > settings.gradle.kts
+mkdir -p server/src/main/kotlin server/src/test/kotlin app/shared/src/commonMain app/shared/src/commonTest
+# gradlew: records its arguments, prints the file named by $SAYS and exits with $EXIT.
+cat > gradlew <<'SH'
+#!/bin/sh
+echo "$*" > asked
+case "$2" in *Classes|*:classes|*Test|*:test) [ -n "$NO_TASK" ] || echo "> Task $2" ;; esac
+[ -n "$SAYS" ] && cat "$SAYS"
+exit "${EXIT:-0}"
+SH
+chmod +x gradlew
+report() { # module directory, task, xml body
+  mkdir -p "$1/build/test-results/$2"; rm -f "$1/build/test-results/$2"/*.xml
+  printf '<?xml version="1.0"?>\n<testsuite name="s" tests="3">\n%s\n</testsuite>\n' "$3" > "$1/build/test-results/$2/TEST-s.xml"
+}
+
+# --- build
+check "build: ok" 0 '=== BUILD server: ok, 0 warnings' tack build server
+asked "build: assemble of the project" ':server:assemble'
+check "build: a nested module" 0 '=== BUILD app-shared: ok' tack build app/shared -p jvm
+asked "build: a platform of a multiplatform module" ':app:shared:jvmMainClasses'
+check "build: a platform of a JVM module" 0 '' tack build server -p jvm
+asked "build: classes" ':server:classes'
+check "build: no native target fallback" 2 'cannot select iosSimulatorArm64' tack build server -p iosSimulatorArm64
+check "test: no native target fallback" 2 'cannot select iosSimulatorArm64' tack test server -p iosSimulatorArm64
+check "build: an unobserved target task is not a pass" 2 'not observed' env NO_TASK=1 tack build app/shared -p jvm
+check "build: the root project" 0 '=== BUILD .: ok' tack build .
+asked "build: no project path" 'assemble'
+printf 'e: file://%s/server/src/main/kotlin/A.kt:3:7 Unresolved reference: x\nw: file://%s/server/src/main/kotlin/A.kt:9:1 Deprecated\ne: file://%s/server/src/main/kotlin/A.kt:3:7 Unresolved reference: x\nFAILURE: Build failed with an exception.\n' "$work" "$work" "$work" > errors.txt
+check "build: an error once, with its location" 1 'server/src/main/kotlin/A.kt:3:7: error: Unresolved reference: x' env SAYS=errors.txt EXIT=1 tack build server
+check "build: the outcome counts" 1 '=== BUILD server: FAILED, 1 errors, 1 warnings' env SAYS=errors.txt EXIT=1 tack build server
+check "build: warnings on request" 0 'A.kt:9:1: warning: Deprecated' env SAYS=errors.txt tack build server -w
+printf 'FAILURE: Build failed with an exception.\n\n* What went wrong:\nCould not resolve com.example:lib:1.0.\n\n* Try:\n> Run with --scan\n' > wrong.txt
+check "build: a failure that is not the compiler" 1 'Could not resolve com.example:lib:1.0.' env SAYS=wrong.txt EXIT=1 tack build server
+check "build: an unknown module" 2 'no such module directory: nothing' tack build nothing -p jvm
+
+# --- test
+report server test '<testcase name="adds()" classname="example.MathTest"/><testcase name="parses[jvm]" classname="suite_example.ParseSpec"/><testcase name="later" classname="example.MathTest"><skipped/></testcase>'
+check "test: passes are one line" 0 '=== TESTS server: 0 failed, 2 passed, 1 skipped' tack test server
+asked "test: the JVM module's task" ':server:test'
+check "test: old XML is not a new task outcome" 1 'none ran' env NO_TASK=1 tack test server
+echo '<testsuite>' > server/build/test-results/test/incomplete.xml
+check "test: a passing case cannot mask a corrupt sibling report" 2 'invalid test report' tack test server
+rm server/build/test-results/test/incomplete.xml
+check "test: a suite and a name become the filter" 0 '' tack test server MathTest adds
+asked "test: the filter" '--tests *MathTest*adds*'
+report app/shared jvmTest '<testcase name="x" classname="a.B"/>'
+check "test: a multiplatform module runs on the JVM" 0 '=== TESTS app/shared: 0 failed, 1 passed' tack test app/shared
+asked "test: jvmTest" ':app:shared:jvmTest'
+report app/shared iosSimulatorArm64Test '<testcase name="x" classname="a.B"/>'
+check "test: another platform" 0 '' tack test app/shared -p iosSimulatorArm64
+asked "test: the platform's task" ':app:shared:iosSimulatorArm64Test'
+report app/shared wasmJsNodeTest '<testcase name="node" classname="Decoder"/>'
+report app/shared wasmJsBrowserTest '<testcase name="browser" classname="Decoder"/>'
+report app/shared wasmJsTest '<testcase name="obsolete" classname="Decoder"><failure/></testcase>'
+printf '%s\n' '> Task :app:shared:wasmJsNodeTest FROM-CACHE' '> Task :app:shared:wasmJsBrowserTest' '> Task :app:shared:wasmJsTest' > wasm.txt
+check "test: aggregate counts each participating environment" 0 '0 failed, 2 passed' env SAYS=wasm.txt tack test app/shared -p wasmJs
+printf '%s\n' '> Task :app:shared:wasmJsNodeTest UP-TO-DATE' '> Task :server:wasmJsBrowserTest' '> Task :app:shared:wasmJsBrowserTest SKIPPED' '> Task :app:shared:wasmJsTest' > wasm.txt
+check "test: skipped and other-project reports are excluded" 0 '0 failed, 1 passed' env SAYS=wasm.txt tack test app/shared -p wasmJs
+report app/shared wasmJsNodeTest '<testcase name="missing" classname="Decoder"><failure message="expected safe"/></testcase>'
+printf '%s\n' '> Task :app:shared:wasmJsNodeTest FAILED' 'There were failing tests.' > wasm.txt
+check "test: failed child before aggregate ran" 1 'FAILED Decoder↘missing' env SAYS=wasm.txt EXIT=1 tack test app/shared -p wasmJs
+check "test: aggregate rerun uses its supported arguments" 1 'rerun: tack test app/shared -p wasmJs' env SAYS=wasm.txt EXIT=1 tack test app/shared -p wasmJs
+report server test '<testcase name="adds()" classname="example.MathTest"><failure message="expected 3 but was 4">java.lang.AssertionError: expected 3 but was 4
+	at org.junit.Assert.fail(Assert.java:1)
+	at example.MathTest.adds(MathTest.kt:7)</failure></testcase><testcase name="parses[jvm]" classname="suite_example.ParseSpec"/>'
+echo 'There were failing tests. See the report at: file:///x' > failing.txt
+check "test: a failure names the test" 1 'FAILED MathTest↘adds' env SAYS=failing.txt EXIT=1 tack test server
+check "test: the project's frame, not the framework's" 1 'at example.MathTest.adds(MathTest.kt:7)' env SAYS=failing.txt EXIT=1 tack test server
+if echo "$output" | grep -q 'org.junit.Assert'; then echo "FAILED test: a framework frame is printed"; exit 1; fi; cases=$((cases + 1))
+check "test: what to run next" 1 "rerun: tack test server MathTest 'adds'" env SAYS=failing.txt EXIT=1 tack test server
+check "test: the outcome is the last line" 0 '=== TESTS server: 1 failed, 1 passed' sh -c 'SAYS=failing.txt EXIT=1 tack test server | tail -1'
+check "test: the failed run's log is kept" 0 '1 lines match /failing tests/' tack test server -F -g 'failing tests'
+echo 'No tests found for given includes: [*Nothing*](--tests filter)' > none.txt
+check "test: no test matched" 1 'No test matched the pattern *Nothing*' env SAYS=none.txt EXIT=1 tack test server Nothing
+check "test: a compilation error is no test result" 1 '=== TESTS server: none ran' env SAYS=errors.txt EXIT=1 tack test server
+check "test: with its diagnostics" 1 'A.kt:3:7: error: Unresolved reference: x' env SAYS=errors.txt EXIT=1 tack test server
+report server test '<testcase name="a" classname="x.Y"/>'
+check "test: several modules end with one line" 0 '=== ALL: ok' tack test server,app/shared
+check "test: all is every included project with tests" 0 '=== TESTS app/shared: 0 failed, 1 passed' tack test all
+check "test: repeated runs rerun the task" 0 '=== RUNS server: 0 of 2 failed' tack test server -n 2
+asked "test: --rerun" '--rerun'
+
+echo "=== GRADLE: $cases cases passed"

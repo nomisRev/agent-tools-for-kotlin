@@ -1,0 +1,173 @@
+#!/bin/sh
+# Exercise the real tack test and tack build with deterministic toolchain outcomes, without a toolchain build,
+# and tack device with stand-ins for the Android CLI and adb, without a device.
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
+export TACK_ROOT="$work" PATH="$root/bin:$PATH"; cd "$work" || exit 1
+mkdir -p api/test server/test
+printf 'modules:\n  - api\n  - server\n' > project.yaml
+echo 'product: jvm/lib' > api/module.yaml; echo 'product: jvm/app' > server/module.yaml
+cases=0
+
+toolchain() { printf '#!/bin/sh\n%s\n%s\n' '[ "$1" != show ] || { printf "%s\n" "│ api │ JVM │" "│     │ IOS_SIMULATOR_ARM64 │" "│ server │ JVM │"; exit 0; }' "$1" > kotlin; chmod +x kotlin; }
+check() { # name, expected exit code, expected text, command...
+  name=$1 code=$2 text=$3; shift 3
+  output=$("$@" 2>&1); status=$?
+  [ "$status" -eq "$code" ] || { echo "FAILED $name: exit $status, expected $code"; echo "$output"; exit 1; }
+  echo "$output" | grep -qF -- "$text" || { echo "FAILED $name: output lacks '$text'"; echo "$output"; exit 1; }
+  cases=$((cases + 1))
+}
+
+toolchain 'echo "=== TESTS probe: 0 failed, 2 passed"; echo "=== END"'
+check "no failed run yet: -F has nothing to read" 2 'no log of an earlier failed run' tack test api -F
+check "passing run" 0 '2 passed' tack test api
+check "several modules" 0 '=== TESTS probe: 0 failed, 2 passed' tack test api,server
+check "all modules" 0 '=== ALL: ok' tack test all
+mkdir -p native/test@ios
+printf '  - native\n' >> project.yaml
+touch native/module.yaml
+check "all cannot omit a target-only module" 2 'native has only platform-specific tests' tack test all
+check "all includes target-only modules with an explicit target" 0 '=== TESTS probe: 0 failed, 2 passed' tack test all -p iosSimulatorArm64
+test -f build/tb/native.iosSimulatorArm64.log || exit 1
+toolchain 'echo "=== TESTS probe: 0 failed, 1 passed"'
+check "truncated result" 1 'incomplete or invalid test report' tack test api
+toolchain 'echo "=== TESTS probe: unknown"; echo "=== END"'
+check "malformed result" 1 'incomplete or invalid test report' tack test api
+toolchain 'echo "=== TESTS probe: 0 failed, 2 passed"; echo "=== END"'
+check "log lines by regex" 0 '1 log lines match /2 passed/' tack test api -g '2 passed'
+check "last log without a run" 0 '2 passed' tack test api -L
+check "repeated runs" 0 '=== RUNS api: 0 of 3 failed' tack test api -n 3
+check "a pass is one line, without the log" 0 '=== TESTS probe: 0 failed, 2 passed' sh -c 'tack test api | wc -l | grep -qx " *1" && tack test api'
+check "several modules end with all" 0 '=== ALL: ok' sh -c 'tack test api,server | tail -1'
+toolchain 'echo "=== TESTS probe: 1 failed, 0 passed"; echo "FAILED a.B↘c"; echo "=== END"'
+check "failing run" 1 '1 failed' tack test api
+check "one failing module fails all" 1 '1 failed' tack test api,server
+check "tail keeps the outcome" 0 '=== TESTS probe: 1 failed, 0 passed' sh -c 'tack test api | tail -1'
+check "head keeps the outcome" 0 '=== TESTS probe: 1 failed, 0 passed' sh -c 'tack test api | head -1'
+check "all names the failed modules" 0 '=== ALL: FAILED in api server' sh -c 'tack test api,server | tail -1'
+check "one failed test: its rerun" 1 "rerun: tack test api B 'c'" tack test api
+check "the rerun keeps the platform" 1 "rerun: tack test api B 'c' -p iosSimulatorArm64" tack test api -p iosSimulatorArm64
+check "the full stack: where to read it" 1 "more: tack test api -F -g 'Caused by|Exception'" tack test api
+toolchain 'echo "=== TESTS probe: 0 failed, 2 passed"; echo "=== END"'
+check "a later passing run" 0 '2 passed' tack test api
+check "the failed run stays readable after it" 1 'FAILED a.B↘c' tack test api -F
+toolchain 'echo "=== TESTS probe: 2 failed, 0 passed"; echo "FAILED a.B↘it'"'"'s c"; echo "FAILED a.B↘d"; echo "=== END"'
+check "failures of one suite: the suite's rerun" 1 'rerun: tack test api B' tack test api
+toolchain 'echo "=== TESTS probe: 1 failed, 0 passed"; echo "FAILED a.B↘it'"'"'s c"; echo "=== END"'
+check "a quote in the name is escaped" 1 "rerun: tack test api B 'it'\\''s c'" tack test api
+toolchain 'echo "=== TESTS probe: 2 failed, 0 passed"; echo "FAILED a.B↘c"; echo "FAILED a.D↘e"; echo "=== END"'
+check "failures in several suites: no rerun" 1 'more:' sh -c '! tack test api | grep -q rerun: && tack test api'
+toolchain 'echo "Could not find a valid Docker environment"; echo "=== TESTS probe: 5 failed, 0 passed"; echo "FAILED a.B↘c"; echo "  the same failure in 4 more:"; echo "=== END"'
+check "Docker down: the hint, and no rerun of unnamed failures" 1 'hint: Docker is not running' sh -c '! tack test api | grep -q rerun: && tack test api'
+check "repeated failing runs" 1 '2 FAILED a.B↘c' tack test api -n 2
+toolchain 'echo "=== TESTS probe: 0 failed, 0 passed"; echo "=== END"'
+check "nothing matched" 1 'No test matched the pattern *Missing*' tack test api Missing
+check "read again, the pattern is not this call's" 1 'No test matched the pattern of that run' tack test api -F
+toolchain 'echo "Internal error: cache denied"; exit 2'
+check "toolchain failure" 2 'cache denied' tack test api
+check "build failure without diagnostics" 2 'cache denied' tack build api
+check "kb: a failure without diagnostics names the log" 2 'more: build/kb/api.log' tack build api
+diagnostic='    ╭─ ERROR: Unresolved reference
+    │ of something.
+    │
+    │ → api/src/A.kt:3:7 (api)
+    │
+  3 │   code
+    ╰─
+    ╭─ ERROR: unresolved reference of something.
+    │ → api/src/A.kt:3:7 (api)
+    ╰─
+    ╭─ WARNING: Unused.
+    │ → api/src/B.kt:1:1 (api)
+    ╰─'
+printf '%s\n' "$diagnostic" > compiler.txt
+toolchain 'cat compiler.txt; echo "ERROR: Task :api:compileJvm failed"; exit 1'
+check "compile error in tests" 1 'api/src/A.kt:3:7: error: Unresolved reference of something.' tack test api
+check "compile error counted once per location" 1 '=== BUILD api: FAILED, 1 errors, 1 warnings' tack build api
+check "kb: tail keeps the outcome" 0 '=== BUILD api: FAILED, 1 errors, 1 warnings' sh -c 'tack build api | tail -1'
+check "kb: head keeps the outcome" 0 '=== BUILD api: FAILED, 1 errors, 1 warnings' sh -c 'tack build api | head -1'
+check "task failure line" 1 'ERROR: Task :api:compileJvm failed' tack build api server
+toolchain 'cat compiler.txt; exit 0'
+check "a supported module cannot hide an unsupported module/target pair" 2 'cannot select iosSimulatorArm64 in server' tack build api server -p iosSimulatorArm64
+check "accepts a continuation row in the module model" 0 '[iosSimulatorArm64]' tack build api -p iosSimulatorArm64
+check "successful build" 0 '=== BUILD api+server: ok, 1 warnings' tack build api server -p jvm
+check "kb: a success is one line, without the log" 0 '=== BUILD api: ok, 1 warnings' sh -c 'tack build api | wc -l | grep -qx " *1" && tack build api'
+check "warnings on request" 0 'api/src/B.kt:1:1: warning: Unused.' tack build api -w
+for arguments in 'api -p' 'api --unknown' 'api Suite test extra' 'api -n' 'api -g'; do
+  # shellcheck disable=SC2086
+  check "usage: tb $arguments" 2 '' tack test $arguments
+done
+check "usage: kb" 2 'usage' tack build
+
+# tack device against stand-ins for `android` and `adb`: target matching, argument handling, failures.
+mkdir -p scripts bin; printf '[device]\npackage = "gavel.android"\n' > tack.toml; real_path=$PATH; PATH=$work/bin:$PATH
+field() { printf '{"class":"EditText","resource-id":"amount","text":"%s","state":["FOCUSED"],"bounds":"[0,100][200,300]","center":"[100,200]"}' "$1"; }
+node() { printf '{"resource-id":"%s","bounds":"[0,0][10,10]","center":"%s"}' "$1" "$2"; }
+printf '[%s,{"text":"submit","bounds":"[0,0][10,10]","center":"[5,5]"},{"resource-id":"submit","bounds":"[63,654][1017,780]","center":"[540,717]","children":[{"text":"Sign in","bounds":"[484,690][596,743]","center":"[540,716]"}]},%s,%s,%s]\n' \
+  "$(field 12)" "$(node left '[-5,10]')" "$(node beyond '[2000,10]')" "$(node nowhere '')" > layout.json
+printf '[%s]\n' "$(field '')" > cleared.json; printf '[%s]\n' "$(field 'correct horse')" > typed.json
+printf '#!/bin/sh\n[ "$1" = layout ] && { echo "Installing layout instrumentation server..."; cat layout.json; }\n' > bin/android
+cat > bin/adb <<'EOF'
+#!/bin/sh
+echo "$*" >> adb.log
+case "$*" in
+  devices) echo "List of devices attached"; cat devices.txt ;;
+  *"dumpsys window displays") echo "    init=1080x1920 420dpi cur=1080x1920 app=1080x1920" ;;
+  *"dumpsys window") cat ime.txt ;;
+  *"input tap"*) [ ! -f refuse-taps ] ;;
+  *"input keyevent KEYCODE_ENTER") [ ! -f refuse-keys ] ;;
+  *keycombination*) cp cleared.json layout.json ;;
+  *"input text"*) cp typed.json layout.json ;;
+esac
+EOF
+chmod +x bin/android bin/adb; printf 'emulator-5554\tdevice\n' > devices.txt
+echo "  InsetsSource id=3 type=ime frame=[0,1174][1080,1920] visibleFrame=[0,1174][1080,1920] visible=true" > ime.txt
+check "device: wait by tag" 0 'ok: submit' tack device wait submit
+check "device: wait by exact text" 0 'ok: Sign in' tack device wait 'Sign in'
+check "device: text is not matched in part" 1 "FAILED: 'Sign' not found after 1s" tack device wait Sign 1
+check "device: the tag wins over a text" 0 '63 654 1017 780' tack device bounds submit
+check "device: tree" 0 'submit | - | [63,654][1017,780]' tack device tree
+check "device: tap" 0 'ok: tap submit' tack device tap submit
+check "device: tap at the centre, on the one device" 0 '-s emulator-5554 shell input tap 540 717' cat adb.log
+check "device: no tap at a negative centre" 1 "FAILED: 'left' has no centre to tap" tack device tap left
+check "device: no tap without a centre" 1 "FAILED: 'nowhere' has no centre to tap" tack device tap nowhere
+check "device: no tap outside the screen" 1 "FAILED: 'beyond' is outside the screen: centre 2000 10, screen 1080 1920" tack device tap beyond
+: > refuse-taps
+check "device: a tap adb refuses is not ok" 1 "FAILED: adb could not tap 'submit' at 540 717" tack device tap submit
+rm refuse-taps
+check "device: keyboard shown" 0 'shown 1174' tack device keyboard
+echo "  InsetsSource id=3 type=ime frame=[0,0][0,0] visibleFrame=[0,1080][1920,1080] visible=false" > ime.txt
+check "device: keyboard hidden" 0 'hidden' tack device keyboard
+echo "error: closed" > ime.txt
+check "device: an unreadable keyboard state is not hidden" 1 "FAILED: the keyboard's state cannot be read" tack device keyboard
+check "device: non-ASCII text is refused" 1 'FAILED: type sends printable ASCII only' tack device type amount 'héllo'
+check "device: type" 0 'ok: type amount' tack device type amount 'correct horse'
+check "device: type clears by select-all and delete" 0 'input keycombination KEYCODE_CTRL_LEFT KEYCODE_A && input keyevent KEYCODE_DEL' cat adb.log
+check "device: a space is typed as %s" 0 "shell input text 'correct%shorse'" cat adb.log
+for arguments in '' 'unknown' 'wait' 'wait submit soon' 'tap' 'type amount' 'rotate sideways' 'key' 'key escape' 'scroll' 'scroll sideways' 'keyboard up' 'keyboard shown soon' 'up frsh' 'shot'; do
+  # shellcheck disable=SC2086
+  check "usage: device $arguments" 2 '' tack device $arguments
+done
+check "device: key" 0 'ok: key enter' tack device key enter
+check "device: Enter goes to the one device" 0 '-s emulator-5554 shell input keyevent KEYCODE_ENTER' cat adb.log
+: > refuse-keys
+check "device: a key adb refuses is not ok" 1 'FAILED: adb could not send enter' tack device key enter
+rm refuse-keys
+check "device: focused" 0 'amount' tack device focused
+printf '[%s]\n' "$(field 'two\tlines\nhere')" > layout.json
+check "device: an escaped tab or line break in a text" 0 'amount | two' tack device tree
+printf 'emulator-5554\tdevice\nemulator-5556\tdevice\n' > devices.txt
+check "device: several devices need a choice" 1 'FAILED: several devices: set ANDROID_SERIAL to one of emulator-5554 emulator-5556' tack device tree
+printf '[%s]\n' "$(field 12)" > layout.json
+check "device: ANDROID_SERIAL chooses" 0 'ok: type amount' env ANDROID_SERIAL=emulator-5556 tack device type amount 'correct horse'
+check "device: every call names the chosen device" 0 "-s emulator-5556 shell input text 'correct%shorse'" cat adb.log
+check "device: an unknown ANDROID_SERIAL" 1 'FAILED: ANDROID_SERIAL=usb-1 is not a connected device' env ANDROID_SERIAL=usb-1 tack device tree
+printf 'emulator-5554\tdevice\n' > devices.txt; rm layout.json
+check "device: no layout is not an empty tree" 1 'FAILED: android layout returned no tree' tack device tree
+: > devices.txt
+check "device: no device" 1 'FAILED: no device connected' tack device tree
+rm bin/android
+check "device: a missing tool" 2 'tack device needs `android` on PATH' env PATH="$work/bin:/usr/bin:/bin" "$root/bin/tack" device tree
+PATH=$real_path
+
+echo "$cases runner cases passed; root, fixture and copyable wrappers match"

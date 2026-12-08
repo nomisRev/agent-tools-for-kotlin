@@ -1,0 +1,48 @@
+[versions]
+ktfmt = "0.65"
+arrow = "2.3.0"
+spine = "0.12.2"
+exposed = "1.6.0"
+hikari = "7.1.0"
+postgresql = "42.7.14"
+flyway = "13.12.2"
+testcontainers = "2.0.5"
+testballoon = "1.2.0"
+logback = "1.5.38"
+molecule = "2.2.0"
+lifecycle = "2.11.0"
+navigation3 = "1.2.0"
+coroutines = "1.11.0"
+
+[libraries]
+arrow-core = { module = "io.arrow-kt:arrow-core", version.ref = "arrow" }
+arrow-fx-coroutines = { module = "io.arrow-kt:arrow-fx-coroutines", version.ref = "arrow" }
+arrow-resilience = { module = "io.arrow-kt:arrow-resilience", version.ref = "arrow" }
+suspendapp = { module = "io.arrow-kt:suspendapp", version.ref = "arrow" }
+suspendapp-ktor = { module = "io.arrow-kt:suspendapp-ktor", version.ref = "arrow" }
+spine-api = { module = "dev.opensavvy.spine:api", version.ref = "spine" }
+spine-server = { module = "dev.opensavvy.spine:server", version.ref = "spine" }
+spine-server-arrow = { module = "dev.opensavvy.spine:server-arrow", version.ref = "spine" }
+spine-client = { module = "dev.opensavvy.spine:client", version.ref = "spine" }
+exposed-jdbc = { module = "org.jetbrains.exposed:exposed-jdbc", version.ref = "exposed" }
+exposed-kotlin-datetime = { module = "org.jetbrains.exposed:exposed-kotlin-datetime", version.ref = "exposed" }
+exposed-migration-jdbc = { module = "org.jetbrains.exposed:exposed-migration-jdbc", version.ref = "exposed" }
+hikari = { module = "com.zaxxer:HikariCP", version.ref = "hikari" }
+postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
+flyway-core = { module = "org.flywaydb:flyway-core", version.ref = "flyway" }
+flyway-postgresql = { module = "org.flywaydb:flyway-database-postgresql", version.ref = "flyway" }
+testcontainers-postgresql = { module = "org.testcontainers:testcontainers-postgresql", version.ref = "testcontainers" }
+logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "logback" }
+testballoon-framework-core = { module = "de.infix.testBalloon:testBalloon-framework-core", version.ref = "testballoon" }
+testballoon-compiler-plugin = { module = "de.infix.testBalloon:testBalloon-compiler-plugin", version.ref = "testballoon" }
+turbine = { module = "app.cash.turbine:turbine", version = "1.2.1" }
+molecule-runtime = { module = "app.cash.molecule:molecule-runtime", version.ref = "molecule" }
+lifecycle-viewmodel-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-compose", version.ref = "lifecycle" }
+lifecycle-runtime-compose = { module = "org.jetbrains.androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycle" }
+lifecycle-viewmodel-navigation3 = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-navigation3", version.ref = "lifecycle" }
+navigation3-ui = { module = "org.jetbrains.androidx.navigation3:navigation3-ui", version.ref = "navigation3" }
+kotlinx-coroutines-swing = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-swing", version.ref = "coroutines" }
+ktor-client-engine-defaults = { module = "io.ktor:ktor-client-engine-defaults" }
+ktor-client-mock = { module = "io.ktor:ktor-client-mock" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version = "1.13.0" }
+java-keyring = { module = "com.github.javakeyring:java-keyring", version = "1.0.4" }

@@ -1,0 +1,40 @@
+product: jvm/lib
+
+apply:
+  - ../../kotlin-2.5.module-template.yaml
+
+dependencies:
+  - $libs.arrow.core
+  - $libs.arrow.fx
+  - $libs.arrow.resilience
+  - $libs.exposed
+  - $libs.exposed.datetime
+  - $libs.postgresql
+  - $libs.hikari
+  - $libs.flyway
+  - $libs.flyway.postgres
+  - $libs.spine.client
+  - $libs.lifecycle.viewmodel
+  - $libs.lifecycle.runtime
+  - $libs.molecule
+  - $compose.runtime
+  - $kotlin.serialization.json
+
+test-dependencies:
+  - $libs.ktor.mock
+  - $libs.turbine
+  - $libs.testballoon.core
+  - $libs.testcontainers
+
+settings:
+  ktor: enabled
+  compose: enabled
+  kotlin:
+    serialization: enabled
+    optIns: [arrow.core.raise.ExperimentalRaiseAccumulateApi]
+
+test-settings:
+  kotlin:
+    compilerPlugins:
+      - id: de.infix.testBalloon
+        dependency: $libs.testballoon.plugin
