@@ -2,13 +2,11 @@
 
 Applies when building, running or publishing the server's container image.
 
-Not run in this harness. The image is built by the user's local, unpublished Kotlin Toolchain
-plugins in `/Users/simonvergauwen/Developer/ktor-amper/ktor-sample`: `ktor-plugin` and the
-`jib-plugin` it depends on. They build with Jib: no Dockerfile, and no Docker daemon for
-`buildImage`. The sample's wrapper pins Kotlin Toolchain 0.12.2 and this harness is on 0.14.0:
-update the wrapper and build the plugins on it before use (not tried). Read the plugins'
-`plugin.yaml` and `src/settings.kt` for the settings. To change or write such a plugin, select the
-external skill `kotlin-tooling-kotlin-toolchain-plugin-authoring` in `tack.toml`.
+The [plugin sources](../../../examples/container-image) are from the Toolchain 0.12.2
+sample at revision `7ecbd3a`. Copy both directories and add
+`jib-core = "com.google.cloud.tools:jib-core:0.28.2"` under `[libraries]` in the version catalog.
+Compatibility with Tack's 0.14.0 wrapper still needs a build. The plugin-authoring skill
+is available as `kotlin-tooling-kotlin-toolchain-plugin-authoring` in `tack.toml`.
 
 ## Register
 
@@ -47,7 +45,7 @@ plugins:
   `customBaseImage` is set.
 - The main class is `settings.jvm.mainClass`.
 - `platforms` defaults to `linux/amd64`; only `publishImage` builds more than one.
-- `portMappings`, `environmentVariables` and `hostEnvironmentVariables` serve `runDocker`.
+- See `ktor-plugin/src/settings.kt` for the supported `runDocker` options.
 - There is no option for an OpenTelemetry Java agent.
 
 ## Commands

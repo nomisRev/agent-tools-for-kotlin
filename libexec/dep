@@ -2,11 +2,12 @@
 # Read what a dependency really exposes: resolved versions, sources, declarations, bytecode.
 # Works without an IDE. It reads the Kotlin Toolchain's own resolution and its local cache.
 #
-#   tack dep list [-m module] [text]            resolved coordinates of a module (tests included)
+#   tack dep list [-m module] [-p platform] [--scope compile|runtime] [--exclude-tests] [text]
 #   tack dep find <name> [-m module]            declarations of <name> in the sources of the dependencies
 #   tack dep grep <regex> [-m module] [-a art]  any text in those sources (-a narrows to artifacts matching art)
 #   tack dep src <artifact>                     unpack one artifact's sources; prints the directory and its files
 #   tack dep javap <artifact> <class>           javap -p of a class (add -c as a third argument for bytecode)
+#   tack dep klib <path>|<group:artifact> ...   inspect Kotlin/Native library info or ABI; see dep klib --help
 #   -n <lines>  how many lines list, find, grep and src print (default 20); --all prints every line
 #
 #   tack dep find routeWithRaise                where is it declared, with which overloads
@@ -18,27 +19,59 @@
 # is the one the module resolves, never a guess. Sources are unpacked once into build/dep/src/.
 # A multiplatform library is read from its -jvm artifact, whose sources jar holds commonMain too.
 # A cut answer ends with "... N more"; a module that cannot be resolved makes the exit status 2.
+# To trace a path: ./kotlin show dependencies -m <module> -p <platform> --filter <group:artifact>
 
+if [ -z "${KOTLIN_TOOLCHAIN_CACHE:-}" ]; then
+  case $(uname -s) in
+    Darwin*) KOTLIN_TOOLCHAIN_CACHE="$HOME/Library/Caches/JetBrains/Kotlin" ;;
+    CYGWIN*|MSYS*|MINGW*) KOTLIN_TOOLCHAIN_CACHE="$(cygpath -u "$LOCALAPPDATA")/JetBrains/Kotlin" ;;
+    *) KOTLIN_TOOLCHAIN_CACHE="$HOME/.cache/JetBrains/Kotlin" ;;
+  esac
+fi
+export KOTLIN_TOOLCHAIN_CACHE
+if [ "${1:-}" = klib ]; then
+  shift
+  exec "$TACK_HOME/libexec/klib" "$@"
+fi
 cd "${TACK_ROOT:?run through tack}" || exit 2
-cache=${KOTLIN_TOOLCHAIN_CACHE:-$HOME/Library/Caches/JetBrains/Kotlin}/.m2.cache
+if [ ! -f project.yaml ] && { [ -f settings.gradle.kts ] || [ -f settings.gradle ]; }; then
+  exec "$TACK_HOME/libexec/gradle" dep "$@"
+fi
+cache=$KOTLIN_TOOLCHAIN_CACHE/.m2.cache
 out=build/dep
 mkdir -p "$out/src"
-failed=$(mktemp); trap 'rm -f "$failed"' EXIT   # resolution failures, written from the subshells of a pipeline
+scratch=$(mktemp -d) || exit 2
+trap 'rm -rf "$scratch"' EXIT
+failed=$scratch/failed
 
 command=$1; [ $# -gt 0 ] && shift
 module= artifact= extra= limit=20
+platform= scope= tests=--include-tests
 args=
 while [ $# -gt 0 ]; do
   case "$1" in
-    -m) module=$2; shift 2 ;;
-    -a) artifact=$2; shift 2 ;;
+    -m|-p|--scope|-a|-n)
+      [ -n "${2:-}" ] || { echo "dep: $1 requires a value" >&2; exit 2; }
+      case "$1" in
+        -m) module=$2 ;;
+        -p) platform=$2 ;;
+        --scope) case "$2" in compile|runtime) scope=$2 ;; *) echo "dep: --scope expects compile or runtime" >&2; exit 2 ;; esac ;;
+        -a) artifact=$2 ;;
+        -n) case "$2" in *[!0-9]*) echo "dep: -n wants a number of lines" >&2; exit 2 ;; esac; limit=$2 ;;
+      esac
+      shift 2 ;;
+    --exclude-tests) tests=--exclude-tests; shift ;;
     -c) extra=-c; shift ;;
-    -n) case "$2" in ""|*[!0-9]*) echo "dep: -n wants a number of lines" >&2; exit 2 ;; esac; limit=$2; shift 2 ;;
     --all) limit=0; shift ;;
     *) args="$args
 $1"; shift ;;
   esac
 done
+scoped=false
+if [ -n "$platform$scope" ] || [ "$tests" = --exclude-tests ]; then
+  [ "$command" = list ] || { echo "dep: -p, --scope and --exclude-tests apply to dep list" >&2; exit 2; }
+  scoped=true
+fi
 arg() { echo "$args" | sed -n "$(($1 + 1))p"; }
 # Print the first $limit lines of stdin (all with --all or -n 0) and say how many were left out.
 bounded() { # what to do for more
@@ -57,10 +90,17 @@ modules() {
 resolved() {
   for m in $(modules); do
     list="$out/$(echo "$m" | tr '/.' '__').resolved"
-    if [ ! -s "$list" ] || [ -n "$(find . -maxdepth 3 \( -name module.yaml -o -name 'libs.versions.toml' -o -name project.yaml -o -name '*.module-template.yaml' \) -newer "$list" -not -path './build/*' 2>/dev/null | head -1)" ]; then
-      target="-m $m"; [ "$m" = . ] && target=
-      # shellcheck disable=SC2086
-      ./kotlin show dependencies $target --include-tests >"$list.raw" 2>&1 || { echo "dep: cannot resolve $m: see $list.raw" >&2; echo "$m" >>"$failed"; rm -f "$list"; continue; }
+    if "$scoped"; then list="$scratch/scoped"; fi
+    if "$scoped" || [ ! -s "$list" ] || [ -n "$(find . -maxdepth 3 \( -name module.yaml -o -name 'libs.versions.toml' -o -name project.yaml -o -name '*.module-template.yaml' \) -newer "$list" -not -path './build/*' 2>/dev/null | head -1)" ]; then
+      set -- show dependencies
+      [ "$m" = . ] || set -- "$@" -m "$m"
+      [ -z "$platform" ] || set -- "$@" -p "$platform"
+      [ -z "$scope" ] || set -- "$@" --scope "$scope"
+      if ! ./kotlin "$@" "$tests" >"$list.raw" 2>&1; then
+        echo "dep: cannot resolve $m" >&2
+        if "$scoped"; then tail -n 12 "$list.raw" >&2; else echo "see $list.raw" >&2; fi
+        echo "$m" >>"$failed"; rm -f "$list"; continue
+      fi
       sed -e 's/ (\*)$//' -e 's/ *$//' "$list.raw" \
         | sed -n -E 's/^.*[ :]([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+):[^ :]+ -> ([^ ]+)$/\1:\2/p; s/^.*[ :]([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+:[0-9][^ :]*)$/\1/p' \
         | sort -u >"$list"
@@ -92,12 +132,14 @@ directories() { selected | while read -r coordinate; do unpack "$coordinate"; do
 
 case "$command" in
   list)
+    echo "Origin: Kotlin Toolchain module=${module:-all} platform=${platform:-all} scope=${scope:-compile,runtime} ${tests#--}" >&2
     text=$(arg 1)
     found=$(resolved | { if [ -n "$text" ]; then grep -F -- "$text"; else cat; fi; })
     [ -n "$found" ] || { [ -s "$failed" ] || echo "no resolved coordinate${text:+ contains '$text'}"; finish 1; }
     printf '%s\n' "$found" | bounded "add a text to match, -n <lines> or --all"
     finish 0 ;;
   src)
+    echo "Origin: Kotlin Toolchain module=${module:-all}, common/JVM source JARs across resolution scopes" >&2
     artifact=$(arg 1); [ -n "$artifact" ] || { echo "usage: tack dep src <artifact>" >&2; exit 2; }
     found=$(directories)
     [ -n "$found" ] || { echo "no resolved artifact with sources matches '$artifact'. Try: tack dep list $artifact"; finish 1; }
@@ -107,6 +149,7 @@ case "$command" in
     done
     finish 0 ;;
   find|grep)
+    echo "Origin: Kotlin Toolchain module=${module:-all}, common/JVM source JARs across resolution scopes" >&2
     query=$(arg 1); [ -n "$query" ] || { echo "usage: tack dep $command <text> [-m module] [-a artifact]" >&2; exit 2; }
     regex=$query
     [ "$command" = find ] && regex="(^|[^A-Za-z0-9_])(fun|class|interface|object|val|var|typealias|annotation class|enum class)[^=(]*[ .]$query([^A-Za-z0-9_]|\$)"
@@ -121,6 +164,7 @@ case "$command" in
     echo "$hits" | cut -c1-320 | bounded "narrow with -a <artifact> or -m <module>, or -n <lines>, --all"
     finish 0 ;;
   javap)
+    echo "Origin: Kotlin Toolchain module=${module:-all}, JVM bytecode across resolution scopes" >&2
     artifact=$(arg 1); class=$(arg 2)
     [ -n "$class" ] || { echo "usage: tack dep javap <artifact> <class> [-c]" >&2; exit 2; }
     shown=$(selected | while read -r coordinate; do
@@ -131,5 +175,5 @@ case "$command" in
     [ -n "$shown" ] || { echo "no resolved artifact matching '$artifact' has the class $class"; finish 1; }
     printf '%s\n' "$shown"
     finish 0 ;;
-  *) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; [ "$command" = -h ] || [ "$command" = --help ]; exit $? ;;
+  *) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; [ "$command" = -h ] || [ "$command" = --help ]; exit $? ;;
 esac

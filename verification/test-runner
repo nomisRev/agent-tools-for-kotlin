@@ -9,7 +9,7 @@ printf 'modules:\n  - api\n  - server\n' > project.yaml
 echo 'product: jvm/lib' > api/module.yaml; echo 'product: jvm/app' > server/module.yaml
 cases=0
 
-toolchain() { printf '#!/bin/sh\n%s\n' "$1" > kotlin; chmod +x kotlin; }
+toolchain() { printf '#!/bin/sh\n%s\n%s\n' '[ "$1" != show ] || { printf "%s\n" "│ api │ JVM │" "│     │ IOS_SIMULATOR_ARM64 │" "│ server │ JVM │"; exit 0; }' "$1" > kotlin; chmod +x kotlin; }
 check() { # name, expected exit code, expected text, command...
   name=$1 code=$2 text=$3; shift 3
   output=$("$@" 2>&1); status=$?
@@ -23,6 +23,17 @@ check "no failed run yet: -F has nothing to read" 2 'no log of an earlier failed
 check "passing run" 0 '2 passed' tack test api
 check "several modules" 0 '=== TESTS probe: 0 failed, 2 passed' tack test api,server
 check "all modules" 0 '=== ALL: ok' tack test all
+mkdir -p native/test@ios
+printf '  - native\n' >> project.yaml
+touch native/module.yaml
+check "all cannot omit a target-only module" 2 'native has only platform-specific tests' tack test all
+check "all includes target-only modules with an explicit target" 0 '=== TESTS probe: 0 failed, 2 passed' tack test all -p iosSimulatorArm64
+test -f build/tb/native.iosSimulatorArm64.log || exit 1
+toolchain 'echo "=== TESTS probe: 0 failed, 1 passed"'
+check "truncated result" 1 'incomplete or invalid test report' tack test api
+toolchain 'echo "=== TESTS probe: unknown"; echo "=== END"'
+check "malformed result" 1 'incomplete or invalid test report' tack test api
+toolchain 'echo "=== TESTS probe: 0 failed, 2 passed"; echo "=== END"'
 check "log lines by regex" 0 '1 log lines match /2 passed/' tack test api -g '2 passed'
 check "last log without a run" 0 '2 passed' tack test api -L
 check "repeated runs" 0 '=== RUNS api: 0 of 3 failed' tack test api -n 3
@@ -77,6 +88,8 @@ check "kb: tail keeps the outcome" 0 '=== BUILD api: FAILED, 1 errors, 1 warning
 check "kb: head keeps the outcome" 0 '=== BUILD api: FAILED, 1 errors, 1 warnings' sh -c 'tack build api | head -1'
 check "task failure line" 1 'ERROR: Task :api:compileJvm failed' tack build api server
 toolchain 'cat compiler.txt; exit 0'
+check "a supported module cannot hide an unsupported module/target pair" 2 'cannot select iosSimulatorArm64 in server' tack build api server -p iosSimulatorArm64
+check "accepts a continuation row in the module model" 0 '[iosSimulatorArm64]' tack build api -p iosSimulatorArm64
 check "successful build" 0 '=== BUILD api+server: ok, 1 warnings' tack build api server -p jvm
 check "kb: a success is one line, without the log" 0 '=== BUILD api: ok, 1 warnings' sh -c 'tack build api | wc -l | grep -qx " *1" && tack build api'
 check "warnings on request" 0 'api/src/B.kt:1:1: warning: Unused.' tack build api -w

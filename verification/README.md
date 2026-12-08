@@ -14,15 +14,19 @@ From the repository root:
 verification/check-skills
 verification/test-runner
 verification/test-tools
+verification/test-ide
+verification/test-gradle
+verification/test-gradle-inspection  # GRADLE=/path/to/gradle when absent from PATH
 verification/test-workflow
 verification/test-workflow-metrics
 verification/test-install
 verification/prepare
-tack test probe
+(cd verification && tack test probe)
 # Focused runs:
-tack test probe UpdateTest
-tack test probe PresenterTest
-tack test probe DatabaseTest
+verification/test-klib  # macOS, KLIB=/path/to/bin/klib and GRADLE=/path/to/gradle
+(cd verification && tack test probe UpdateTest)
+(cd verification && tack test probe PresenterTest)
+(cd verification && tack test probe DatabaseTest)
 ```
 
 `prepare` extracts the sign-up presenter from its skill into `probe/src/SignUpExample.kt` so

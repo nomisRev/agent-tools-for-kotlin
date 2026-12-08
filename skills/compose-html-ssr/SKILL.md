@@ -11,9 +11,9 @@ Written against: toolchain 0.14.0.
 
 Also written against Kotlin 2.5.0-RC, `androidx.compose.runtime:runtime` 1.12.0,
 `org.jetbrains.compose.html.eap:html-core-eap` 0.0.2+dev8 and `ktor-server-compose-html`
-0.1.0-SNAPSHOT (`~/Developer/ktor-compose-html`, copied as a source file because it is not
+0.1.0-SNAPSHOT (`assets/ComposeDocumentContent.kt`, copied as a source file because it is not
 published). Built, tested and observed in headless Chrome in the application Tally
-(`~/Developer/tally`), the first of its kind; the EAP's API may move.
+(`examples/tally`), the first of its kind; the EAP's API may move.
 
 This is the web frontend. It replaces `app/` and the `compose-*` skills of the Compose
 Multiplatform app; the server side (`api`, the domain, PostgreSQL, tests) is unchanged.

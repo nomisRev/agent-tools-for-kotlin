@@ -7,7 +7,7 @@ description: Run and drive the desktop Compose app through Hot Reload MCP to ver
 
 Verification scope: [evidence matrix](../../verification/EVIDENCE.md).
 
-Written against: toolchain 0.13.0.
+Written against: toolchain 0.14.0.
 
 This is the desktop JVM app only. For Android see `android-cli`.
 

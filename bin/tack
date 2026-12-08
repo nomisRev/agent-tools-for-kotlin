@@ -5,7 +5,8 @@
 #   tack build <module>... [-p platform] [-w]      compile; errors as file:line:column
 #   tack test <modules> [suite] [test] [-n runs]   run tests; only the result block
 #   tack fmt check | format <paths>                the pinned ktfmt
-#   tack dep find|grep|src|list|javap              what a dependency declares, without an IDE
+#   tack dep find|grep|src|list|javap|jar|klib     what a dependency declares, without an IDE
+#   tack ide <command> | attempts                  run IDE CLI and account for each launch
 #   tack ij status|info|symbol|callers|problems    ask the running IntelliJ IDEA
 #   tack stack up|down|status|log|restart          the services a running-app check needs
 #   tack ui ... | tack device ...                  drive the desktop app | the Android app
@@ -28,7 +29,7 @@ done
 TACK_HOME=$(cd "$(dirname "$self")/.." && pwd) || exit 2
 export TACK_HOME
 
-usage() { sed -n '2,20p' "$self" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,21p' "$self" | sed 's/^# \{0,1\}//'; }
 verb=$1
 case "$verb" in
   ''|-h|--help|help) usage; [ -n "$verb" ]; exit $? ;;
@@ -49,7 +50,7 @@ project_root() {
 
 case "$verb" in
   init) exec "$TACK_HOME/libexec/init" "$@" ;;
-  build|test|fmt|dep|ij|stack|ui|device|skills|workflow|workflow-metrics|root) ;;
+  build|test|fmt|dep|ide|ij|stack|ui|device|skills|workflow|workflow-metrics|root) ;;
   *) echo "tack: unknown command: $verb" >&2; usage >&2; exit 2 ;;
 esac
 

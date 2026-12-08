@@ -58,7 +58,15 @@ entries=
 
 if [ "$modules" = all ]; then
   modules=
-  for entry in $entries; do [ -d "$entry/test" ] && modules="$modules $(basename "$entry")"; done
+  for entry in $entries; do
+    for source in "$entry/test" "$entry"/test@*; do
+      [ -d "$source" ] || continue
+      if [ ! -d "$entry/test" ] && [ -z "$platform" ]; then
+        echo "$entry has only platform-specific tests; select a platform with -p" >&2; exit 2
+      fi
+      modules="$modules $(basename "$entry")"; break
+    done
+  done
   [ -n "$modules" ] || { echo "no module of project.yaml has a test directory" >&2; exit 2; }
 else
   modules=$(echo "$modules" | tr ',' ' ')
@@ -82,7 +90,10 @@ diagnostics() {
 
 report() { # module log
   if grep -q '^=== TESTS' "$2"; then
-    sed -n '/^=== TESTS/,/^=== END/p' "$2" | grep -v '^=== END'
+    if ! awk '/^=== TESTS/ { if (open || $0 !~ /^=== TESTS .+: [0-9]+ failed, [0-9]+ passed$/) exit 1; open=1 } /^=== END$/ { if (!open) exit 1; open=0 } END { if (open) exit 1 }' "$2"; then
+      echo "=== TESTS $1: incomplete or invalid test report (more: $2)"; return 1
+    fi
+    sed -n '/^=== TESTS/,/^=== END/p' "$2" | awk -v p="$platform" '/^=== TESTS/ && p { print $0 " [" p "]"; next } !/^=== END$/'
     if grep -q '^=== TESTS .*: 0 failed, 0 passed' "$2"; then echo "No test matched the pattern $shown"; return 1; fi
     if grep -qE '^=== TESTS .*: [1-9][0-9]* failed,' "$2"; then return 1; fi
     return 0
@@ -137,7 +148,7 @@ finish() { # module, block, log
     rerun "$1" "$2"
     grep -qE 'Could not find a valid Docker environment|find a Docker environment failed' "$3" &&
       echo "hint: Docker is not running; start it (docker info answers once it is up)"
-    echo "more: tack test $1 -F -g 'Caused by|Exception'   (the full output of this failed run)"
+    echo "more: tack test $1${platform:+ -p $platform} -F -g 'Caused by|Exception'   (the full output of this failed run)"
   fi
   echo "$first"
 }
@@ -152,11 +163,12 @@ for module in $modules; do
   done
   on=$platform
   [ -z "$on" ] && grep -q 'platforms:' "$directory/module.yaml" 2>/dev/null && on=jvm
-  log="build/tb/$module.log"
+  prefix="build/tb/$module${platform:+.$platform}"
+  log="$prefix.log"
   count=$((count + 1))
 
   if [ -n "$last" ]; then
-    [ "$last" = failed ] && log="build/tb/$module.failed.log"
+    [ "$last" = failed ] && log="$prefix.failed.log"
     [ -f "$log" ] || { echo "no log of an earlier $([ "$last" = failed ] && echo 'failed ')run: $log" >&2; exit 2; }
     block=$(report "$module" "$log") || { overall=1; failed_modules="$failed_modules $module"; }
     finish "$module" "$block" "$log"
@@ -164,7 +176,7 @@ for module in $modules; do
   fi
 
   run=1 failed_runs=0
-  [ "$runs" -gt 1 ] && rm -f build/tb/"$module".[0-9]*.log
+  [ "$runs" -gt 1 ] && rm -f "$prefix".[0-9]*.log
   while [ "$run" -le "$runs" ]; do
     # A simulator passes only SIMCTL_CHILD_ variables on to the test process.
     TESTBALLOON_INCLUDE_PATTERNS="$pattern" SIMCTL_CHILD_TESTBALLOON_INCLUDE_PATTERNS="$pattern" \
@@ -173,12 +185,12 @@ for module in $modules; do
     if [ "$runs" -eq 1 ]; then
       block=$(report "$module" "$log") || { [ "$status" -eq 0 ] && status=1; }
       # A failed run's log is kept apart, so a later run does not hide it (-F reads it).
-      [ "$status" -ne 0 ] && cp "$log" "build/tb/$module.failed.log"
+      [ "$status" -ne 0 ] && cp "$log" "$prefix.failed.log"
       finish "$module" "$block" "$log"
     else
-      cp "$log" "build/tb/$module.$run.log"
+      cp "$log" "$prefix.$run.log"
       block=$(report "$module" "$log") || { [ "$status" -eq 0 ] && status=1; }
-      [ "$status" -ne 0 ] && cp "$log" "build/tb/$module.failed.log"
+      [ "$status" -ne 0 ] && cp "$log" "$prefix.failed.log"
       echo "run $run: $(echo "$block" | head -1)"
       echo "$block" | grep '^FAILED ' | sed 's/^/  /'
     fi
@@ -191,8 +203,8 @@ for module in $modules; do
   [ "$failed_runs" -gt 0 ] && failed_modules="$failed_modules $module"
   if [ "$runs" -gt 1 ]; then
     echo "=== RUNS $module: $failed_runs of $runs failed"
-    cat build/tb/"$module".[0-9]*.log 2>/dev/null | grep '^FAILED ' | sort | uniq -c | sort -rn | head -20
-    [ "$failed_runs" -gt 0 ] && echo "more: grep -n 'Caused by' build/tb/$module.<run>.log   (each run's full output)"
+    cat "$prefix".[0-9]*.log 2>/dev/null | grep '^FAILED ' | sort | uniq -c | sort -rn | head -20
+    [ "$failed_runs" -gt 0 ] && echo "more: grep -n 'Caused by' $prefix.<run>.log   (each run's full output)"
     echo "=== RUNS $module: $failed_runs of $runs failed"
   fi
 done

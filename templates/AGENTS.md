@@ -95,8 +95,11 @@ scripts/browser [check]               browser-checks/<check>.mjs in headless Chr
 
 - Outline with `ide file-symbols --file <path>`, then read a range with `sed -n a,bp`. Whole files
   only under ~150 lines.
-- Names: `tack ij info`, `tack ij symbol`, `tack ij callers`. Text: `ide search --query <text> --path <dir>`.
+- Names: `tack ij info`, `tack ij symbol`, `tack ij callers`. Text: `tack ide search --query <text> --path <dir>`.
   Libraries: `tack dep`, never the caches or unzipped jars.
+- Use `tack ide` for IDE CLI lookups. A failed launch prints its attempt ID. On a retry pass
+  `tack ide --retry-of <id> <command> ...`. Return the exit code with each command's output,
+  including each result of a batched shell call.
 - A skill's `SKILL.md` is read whole; its `references/` one at a time, as its table says.
 - A skill names the versions it was written against. Past them, check with `tack dep` and correct
   the skill in the harness.
@@ -144,7 +147,7 @@ scripts/browser [check]               browser-checks/<check>.mjs in headless Chr
 - A wrong or missing skill is corrected in the slice that found it, in tack
   (`@HARNESS@/skills`), then `verification/record-evidence` there. Tools are fixed in tack; nothing
   is reinstalled here.
-- Skills point at Gavel (`server/src/gavel/...` in the harness) for working code this project lacks.
+- Skills point at working code in `@HARNESS@/examples/gavel` and `@HARNESS@/examples/tally`.
 - Evidence of this application's checks: `verification/evidence/<date>-<what>/`.
 
 ## Slices

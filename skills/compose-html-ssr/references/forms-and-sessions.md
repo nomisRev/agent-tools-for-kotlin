@@ -3,7 +3,7 @@
 Applies when writing a form, a page that needs a sign-in, the session cookie or the check of
 cross-site requests. Built and tested in Tally's slice 1 (accounts): `server/src/tally/accounts/`,
 `server/src/tally/sessions/`, `server/src/tally/page/LocalPath.kt`, `server/test/AccountsTest.kt`,
-`server/test/CrossSiteTest.kt`, `browser-checks/accounts.mjs` in `~/Developer/tally`. Copy from
+`server/test/CrossSiteTest.kt`, `browser-checks/accounts.mjs` in `examples/tally`. Copy from
 there; this file is the rules and what the libraries do not say.
 
 ## A form: Post/Redirect/Get

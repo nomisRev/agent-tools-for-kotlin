@@ -2,6 +2,10 @@
 
 Applies when you report what was verified, or choose between a presenter test, a UI test and this skill.
 
+On Toolchain 0.14.0 the desktop run flag, MCP startup command and available tools were
+checked against the bundled Gavel project. The server identified itself as Compose Hot Reload
+MCP 1.2.0. The UI walkthrough below used the earlier wrapper.
+
 Kotlin Toolchain 0.13.0, Compose Hot Reload MCP 1.2.0, Compose desktop 1.12.1, on macOS. Verified
 twice: on a single-module fixture with Codex, and on this project's `app/desktop` module with a
 direct MCP client. In the second run the agent typed into the sign-up form, saw the shared

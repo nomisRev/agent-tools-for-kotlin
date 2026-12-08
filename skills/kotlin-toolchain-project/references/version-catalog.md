@@ -32,7 +32,7 @@ testballoon-framework-core = { module = "de.infix.testBalloon:testBalloon-framew
 testballoon-compiler-plugin = { module = "de.infix.testBalloon:testBalloon-compiler-plugin", version.ref = "testballoon" }
 ```
 
-These are the entries of Tally's catalog (`~/Developer/tally/libs.versions.toml`) that every
+These are the entries of Tally's catalog (`examples/tally/libs.versions.toml`) that every
 application has. Optional, added with what needs them:
 
 ```toml

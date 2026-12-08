@@ -18,3 +18,7 @@ Applies when IntelliJ is unavailable, or the need is bytecode, tests or compile 
 
 Multiplatform source sets, projects with several versions of
 one library, and a dependency that has no sources jar at all.
+
+For Gradle projects, use `tack dep jar <dependency> -m <module> --kind type --query <name>`.
+Use `--kind bytecode` with an exact class name to inspect its implementation.
+`tack test --inspect --module <module> --name <text> --lines 0` reads the existing failure trace.

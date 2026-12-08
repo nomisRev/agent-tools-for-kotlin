@@ -32,7 +32,7 @@ verification/            tool tests, skill checks and the probe module that comp
 
 `build` and `test` have two backends, chosen by what the project root holds: the Kotlin Toolchain
 (`project.yaml`, in `libexec/build` and `libexec/test`) and Gradle (`settings.gradle(.kts)`, in
-`libexec/gradle`). Both print the same outcome lines. `dep` speaks the Kotlin Toolchain only.
+`libexec/gradle`). Both print the same outcome lines. Gradle supports `tack dep jar` and `tack test --inspect`.
 
 ## After a change
 
@@ -40,6 +40,8 @@ verification/            tool tests, skill checks and the probe module that comp
 verification/check-skills            metadata, links, the versions skills were written against
 verification/test-runner             tack build, tack test, tack device
 verification/test-tools              tack dep, tack ij, tack ui, tack stack log
+verification/test-ide                IDE launch accounting and scoped search candidates
+verification/test-gradle-inspection  offline binary and XML checks (installed Gradle and JDK)
 verification/test-gradle             tack build and tack test in a Gradle project
 verification/test-stack              tack stack
 verification/test-formatter          tack fmt

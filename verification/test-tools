@@ -29,6 +29,7 @@ cat > kotlin <<'EOF'
 #!/bin/sh
 case "$*" in
   *'-m bad'*) echo "module bad does not exist"; exit 1 ;;
+  'show dependencies -m api -p iosSimulatorArm64 --scope compile --exclude-tests') echo '+--- org.example:lib-iossimulatorarm64:1.0' ;;
   'show dependencies'*) echo '+--- org.example:lib:1.0'; echo '+--- org.example:other:2.0' ;;
   compose-hot-reload-mcp-server) exec sh fake/mcp-server ;;
 esac
@@ -38,12 +39,19 @@ mkdir -p src-lib/example cache/.m2.cache/org/example/lib/1.0
 i=1; while [ $i -le 25 ]; do echo "fun many(a$i: Int) = Unit"; i=$((i + 1)); done > src-lib/example/Many.kt
 (cd src-lib && zip -q -r "$work/cache/.m2.cache/org/example/lib/1.0/lib-1.0-sources.jar" example)
 export KOTLIN_TOOLCHAIN_CACHE="$work/cache"
+check "dep help includes native inspection" 0 'dep klib --help' tack dep --help
 check "dep find is bounded by default" 0 '... 5 more' tack dep find many
 check "dep -n sets the bound" 0 '... 22 more' tack dep find many -n 3
 check "dep --all prints every line" 0 'a25: Int' tack dep find many --all
 lacks "dep --all leaves nothing out" '... '
 check "dep grep is bounded too" 0 '... 23 more' tack dep grep 'Unit' -n 2
 check "dep list matches text" 0 'org.example:other:2.0' tack dep list other
+check "dep list scopes the resolver to the main simulator compilation" 0 'org.example:lib-iossimulatorarm64:1.0' tack dep list -m api -p iosSimulatorArm64 --scope compile --exclude-tests
+lacks "scoped list omits the other configuration" 'org.example:other:2.0'
+check "scoped result carries the resolver scope" 0 'module=api platform=iosSimulatorArm64 scope=compile exclude-tests' tack dep list -m api -p iosSimulatorArm64 --scope compile --exclude-tests
+check "unscoped list still reads the original cache" 0 'org.example:other:2.0' tack dep list
+check "source lookup identifies JVM scope" 0 'common/JVM source JARs' tack dep find many
+check "source lookup refuses a simulator claim" 2 'apply to dep list' tack dep find many -p iosSimulatorArm64
 check "dep without a match" 1 "no match for 'nothing'" tack dep find nothing
 check "dep src lists the unpacked files" 0 'example/Many.kt' tack dep src lib
 check "dep refuses a bad -n" 2 '-n wants a number' tack dep find many -n x

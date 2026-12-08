@@ -5,7 +5,7 @@ Toolchain 0.14.0 (defaults Ktor 3.6.0, JDK 25; Kotlin 2.5.0-RC from
 `kotlin-2.5.module-template.yaml`); a module is addressed on the command line by its directory name.
 
 Done twice: Gavel (the Compose app, in the harness) and Tally (the web frontend,
-`~/Developer/tally`, 2026-11-19, from an empty directory with the steps below).
+`examples/tally`, 2026-11-19, from an empty directory with the steps below).
 
 ## 1. Install
 

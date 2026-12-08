@@ -109,6 +109,9 @@ holds "skills: the project's own skill is kept" -f site/.agents/skills/own/SKILL
 check "skills: the listing marks the selection" 0 '* spine-routes' skills
 check "skills: copies on request" 0 'skills: 2 copied' skills sync --copy
 holds "skills: a copy is no link" ! -L site/.agents/skills/spine-routes
+sed -i.bak 's/^skills = .*/skills = ["kotlin-tooling-kotlin-toolchain-plugin-authoring"]/' site/tack.toml
+check "skills: bundled upstream skill installs offline" 0 'skills: 1 copied' skills sync --copy
+holds "skills: upstream license accompanies the copy" -f site/.agents/skills/kotlin-tooling-kotlin-toolchain-plugin-authoring/LICENSE
 # An external skill, from a local repository standing in for the pinned one.
 (mkdir -p "$work/upstream/skills/far" && cd "$work/upstream" && git init -q && echo '# far' > skills/far/SKILL.md \
   && git add -A && git -c user.name=t -c user.email=t@example.com commit -q -m far)

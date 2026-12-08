@@ -10,7 +10,7 @@ The project selects in tack.toml, by pack or by single skill:
   skills = ["testballoon", "server", "spine-routes"]
 
 A directory in .agents/skills that tack did not put there is the project's own skill and is kept.
-A skill of skills/external.toml lives in another repository and is fetched at its pinned commit.
+A skill of skills/external.toml is bundled or fetched at its pinned commit.
 """
 
 import os
@@ -46,6 +46,8 @@ def external():
 
 def fetched(name, pin):
     """The directory of an external skill at its pinned commit, fetched once."""
+    if "bundled" in pin:
+        return HOME / pin["bundled"]
     place = CACHE / f"{name}@{pin['commit'][:12]}"
     if (place / "SKILL.md").is_file():
         return place

@@ -16,7 +16,7 @@ fi
 [ $# -eq 0 ] || { echo "usage: verification/record-evidence [--check]" >&2; exit 2; }
 
 checks='[]'
-for command in verification/prepare verification/check-skills verification/test-runner verification/test-tools verification/test-gradle verification/test-stack verification/test-formatter verification/test-workflow verification/test-workflow-metrics verification/test-install 'bin/tack test probe'; do
+for command in verification/prepare verification/check-skills verification/test-runner verification/test-tools verification/test-ide verification/test-gradle verification/test-gradle-inspection verification/test-stack verification/test-formatter verification/test-workflow verification/test-workflow-metrics verification/test-install 'bin/tack test probe'; do
   # shellcheck disable=SC2086
   case "$command" in 'bin/tack test probe') output=$(cd verification && "$root/bin/tack" test probe 2>&1); status=$? ;; *) output=$($command 2>&1); status=$? ;; esac
   printf '%s\n' "$output"
@@ -30,9 +30,9 @@ inputs=$(
   {
     printf '%s\n' kotlin kotlin-2.5.module-template.yaml bin/tack skills/compose-mvi-presenters/SKILL.md \
       verification/project.yaml verification/libs.versions.toml verification/check-skills verification/prepare \
-      verification/record-evidence verification/test-runner verification/test-tools verification/test-gradle verification/test-stack verification/test-formatter \
+      verification/record-evidence verification/test-runner verification/test-tools verification/test-ide verification/test-gradle verification/test-gradle-inspection verification/test-stack verification/test-formatter \
       verification/test-workflow verification/test-workflow-metrics verification/test-install
-    find libexec templates -type f
+    find libexec templates vendor -type f
     find verification/probe -type f
     find skills -path '*/assets/*' -type f
   } | sort -u | while read -r name; do printf '%s\t%s\n' "$name" "$(sha "$name")"; done \

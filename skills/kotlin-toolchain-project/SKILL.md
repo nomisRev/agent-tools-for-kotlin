@@ -38,6 +38,8 @@ https://kotlin-toolchain.org/0.14/; print resolved settings with `./kotlin show 
 | See what a setting is called or resolves to | `./kotlin show settings -m server` |
 | See the dependency graph | `./kotlin show dependencies -m server` |
 | See where one library comes from | `./kotlin show dependencies -m server --filter=com.zaxxer:HikariCP` |
+| List the main compile dependencies of a target | `tack dep list -m <module> -p <platform> --scope compile --exclude-tests` |
+| Trace a target's request for a library | `./kotlin show dependencies -m <module> -p <platform> --scope compile --filter <group:artifact>` |
 
 - `tack test server` needs a running Docker daemon (`docker info`); see
   `postgres-testcontainers`.

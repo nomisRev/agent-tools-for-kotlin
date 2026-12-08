@@ -25,6 +25,7 @@ mkdir -p server/src/main/kotlin server/src/test/kotlin app/shared/src/commonMain
 cat > gradlew <<'SH'
 #!/bin/sh
 echo "$*" > asked
+case "$2" in *Classes|*:classes|*Test|*:test) [ -n "$NO_TASK" ] || echo "> Task $2" ;; esac
 [ -n "$SAYS" ] && cat "$SAYS"
 exit "${EXIT:-0}"
 SH
@@ -41,6 +42,9 @@ check "build: a nested module" 0 '=== BUILD app-shared: ok' tack build app/share
 asked "build: a platform of a multiplatform module" ':app:shared:jvmMainClasses'
 check "build: a platform of a JVM module" 0 '' tack build server -p jvm
 asked "build: classes" ':server:classes'
+check "build: no native target fallback" 2 'cannot select iosSimulatorArm64' tack build server -p iosSimulatorArm64
+check "test: no native target fallback" 2 'cannot select iosSimulatorArm64' tack test server -p iosSimulatorArm64
+check "build: an unobserved target task is not a pass" 2 'not observed' env NO_TASK=1 tack build app/shared -p jvm
 check "build: the root project" 0 '=== BUILD .: ok' tack build .
 asked "build: no project path" 'assemble'
 printf 'e: file://%s/server/src/main/kotlin/A.kt:3:7 Unresolved reference: x\nw: file://%s/server/src/main/kotlin/A.kt:9:1 Deprecated\ne: file://%s/server/src/main/kotlin/A.kt:3:7 Unresolved reference: x\nFAILURE: Build failed with an exception.\n' "$work" "$work" "$work" > errors.txt
@@ -55,6 +59,10 @@ check "build: an unknown module" 2 'no such module directory: nothing' tack buil
 report server test '<testcase name="adds()" classname="example.MathTest"/><testcase name="parses[jvm]" classname="suite_example.ParseSpec"/><testcase name="later" classname="example.MathTest"><skipped/></testcase>'
 check "test: passes are one line" 0 '=== TESTS server: 0 failed, 2 passed, 1 skipped' tack test server
 asked "test: the JVM module's task" ':server:test'
+check "test: old XML is not a new task outcome" 1 'none ran' env NO_TASK=1 tack test server
+echo '<testsuite>' > server/build/test-results/test/incomplete.xml
+check "test: a passing case cannot mask a corrupt sibling report" 2 'invalid test report' tack test server
+rm server/build/test-results/test/incomplete.xml
 check "test: a suite and a name become the filter" 0 '' tack test server MathTest adds
 asked "test: the filter" '--tests *MathTest*adds*'
 report app/shared jvmTest '<testcase name="x" classname="a.B"/>'
@@ -63,6 +71,17 @@ asked "test: jvmTest" ':app:shared:jvmTest'
 report app/shared iosSimulatorArm64Test '<testcase name="x" classname="a.B"/>'
 check "test: another platform" 0 '' tack test app/shared -p iosSimulatorArm64
 asked "test: the platform's task" ':app:shared:iosSimulatorArm64Test'
+report app/shared wasmJsNodeTest '<testcase name="node" classname="Decoder"/>'
+report app/shared wasmJsBrowserTest '<testcase name="browser" classname="Decoder"/>'
+report app/shared wasmJsTest '<testcase name="obsolete" classname="Decoder"><failure/></testcase>'
+printf '%s\n' '> Task :app:shared:wasmJsNodeTest FROM-CACHE' '> Task :app:shared:wasmJsBrowserTest' '> Task :app:shared:wasmJsTest' > wasm.txt
+check "test: aggregate counts each participating environment" 0 '0 failed, 2 passed' env SAYS=wasm.txt tack test app/shared -p wasmJs
+printf '%s\n' '> Task :app:shared:wasmJsNodeTest UP-TO-DATE' '> Task :server:wasmJsBrowserTest' '> Task :app:shared:wasmJsBrowserTest SKIPPED' '> Task :app:shared:wasmJsTest' > wasm.txt
+check "test: skipped and other-project reports are excluded" 0 '0 failed, 1 passed' env SAYS=wasm.txt tack test app/shared -p wasmJs
+report app/shared wasmJsNodeTest '<testcase name="missing" classname="Decoder"><failure message="expected safe"/></testcase>'
+printf '%s\n' '> Task :app:shared:wasmJsNodeTest FAILED' 'There were failing tests.' > wasm.txt
+check "test: failed child before aggregate ran" 1 'FAILED Decoder↘missing' env SAYS=wasm.txt EXIT=1 tack test app/shared -p wasmJs
+check "test: aggregate rerun uses its supported arguments" 1 'rerun: tack test app/shared -p wasmJs' env SAYS=wasm.txt EXIT=1 tack test app/shared -p wasmJs
 report server test '<testcase name="adds()" classname="example.MathTest"><failure message="expected 3 but was 4">java.lang.AssertionError: expected 3 but was 4
 	at org.junit.Assert.fail(Assert.java:1)
 	at example.MathTest.adds(MathTest.kt:7)</failure></testcase><testcase name="parses[jvm]" classname="suite_example.ParseSpec"/>'

@@ -9,7 +9,7 @@ checks() {
       && sed -n 3p "$skill" | grep -qE '^description: .+' && [ "$(sed -n 4p "$skill")" = '---' ]; } \
       || echo "$skill: invalid discovery metadata"
   done
-  { echo AGENTS.md; find "$skills" -name '*.md'; } | while read -r page; do
+  { echo AGENTS.md; echo verification/EVIDENCE.md; find "$skills" -name '*.md'; } | while read -r page; do
     grep -oE '\]\([^)]+\)' "$page" | sed -e 's/^](//' -e 's/)$//' | while read -r target; do
       case "$target" in *://*|'#'*) continue ;; esac
       [ -e "$(dirname "$page")/${target%%#*}" ] || echo "$page: broken link ${target%%#*}"

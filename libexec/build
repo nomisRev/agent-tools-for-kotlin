@@ -21,19 +21,39 @@ if [ ! -f project.yaml ] && { [ -f settings.gradle.kts ] || [ -f settings.gradle
   exec "$TACK_HOME/libexec/gradle" build "$@"
 fi
 
-modules= platforms= warnings= name=
+modules= platforms= warnings= name= requested= targets=
 while [ $# -gt 0 ]; do
   case "$1" in
     -p) [ $# -ge 2 ] && [ -n "$2" ] || { echo "-p requires a platform" >&2; exit 2; }
-        platforms="$platforms -p $2"; shift 2 ;;
+        platforms="$platforms -p $2"; targets="$targets $2"; shift 2 ;;
     -w) warnings=1; shift ;;
     -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "unknown option: $1" >&2; exit 2 ;;
-    *) modules="$modules -m $1"; name="${name:+$name+}$1"; shift ;;
+    *) modules="$modules -m $1"; requested="$requested $1"; name="${name:+$name+}$1"; shift ;;
   esac
 done
 [ -n "$modules" ] || { echo "usage: tack build <module>... [-p platform]... [-w]" >&2; exit 2; }
 [ "$name" = all ] && modules=
+
+# The Toolchain silently omits unsupported module/platform pairs from a successful build.
+if [ -n "$targets" ]; then
+  model=$(./kotlin show modules --fields=name,platforms) || exit $?
+  printf '%s\n' "$model" | awk -F '│' -v modules="$requested" -v targets="$targets" '
+    NF == 4 { name=$2; platform=$3; gsub(/ /,"",name); gsub(/ /,"",platform)
+      if (name == "Name") next
+      if (name != "") module=name
+      gsub(/_/,"",platform); if (module && platform) { seen[module]=1; supports[module,tolower(platform)]=1 }
+    }
+    END {
+      if (!length(seen)) { print "cannot read Toolchain module platforms"; exit 2 }
+      n=split(modules,m," "); split(targets,t," "); for (i=1;i<=n;i++) {
+        if (m[i]=="all") for (k in seen) wanted[k]=1; else wanted[m[i]]=1
+      }
+      for (k in wanted) for (j in t) if (!supports[k,tolower(t[j])]) {
+        print "cannot select " t[j] " in " k; exit 2
+      }
+    }' >&2 || exit $?
+fi
 
 # The compiler's diagnostics as "file:line:column: error: message", once per location (targets repeat them).
 diagnostics() {
@@ -51,7 +71,8 @@ diagnostics() {
   ' "$1" | awk -F': (error|warning): ' '{ key = ($1 == "-") ? $0 : $1 } !seen[key]++'
 }
 
-log="build/kb/$name.log"
+suffix=$(printf '%s' "$platforms" | sed 's/ -p /./g')
+log="build/kb/$name$suffix.log"
 mkdir -p build/kb
 # shellcheck disable=SC2086
 ./kotlin build $modules $platforms >"$log" 2>&1
@@ -65,6 +86,7 @@ if [ "$status" -eq 0 ]; then
 else
   outcome="=== BUILD $name: FAILED, $errors errors, $warned warnings"
 fi
+[ -n "$targets" ] && outcome="$outcome [${targets# }]"
 details=$(
   if [ "$status" -ne 0 ]; then
     echo "$found" | grep ': error: ' | head -30

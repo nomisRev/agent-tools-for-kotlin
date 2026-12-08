@@ -98,6 +98,7 @@ fill() {
 fill AGENTS.md | once AGENTS.md
 [ -e CLAUDE.md ] || [ -L CLAUDE.md ] || { ln -s AGENTS.md CLAUDE.md; echo "linked     CLAUDE.md -> AGENTS.md"; }
 fill DECISIONS.md | once DECISIONS.md
+cat "$harness/templates/workflow-measurement.md" | once .workflow/MEASUREMENT.md
 fill tack.toml | once tack.toml
 # The skills tack.toml selects: links into tack, or copies.
 TACK_ROOT=$target "$harness/libexec/skills" sync $([ -n "$link" ] || echo --copy) | tail -1
