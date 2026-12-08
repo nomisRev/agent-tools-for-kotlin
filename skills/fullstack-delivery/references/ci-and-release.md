@@ -9,8 +9,7 @@ Applies when setting up CI, building release artifacts, smoke-testing the packag
 2. Run `tack test api` and `tack test server` with Docker; `tack test shared` only in an application with the
    Compose app. Use macOS runners for selected Apple targets. Keep full `build/tb` logs on failure; the wrapper's exit status gates the build.
 3. Build release artifacts using the pinned toolchain's documented packaging tasks. Run the CLI
-   help rather than guessing a task. The server's container image:
-   [container-image](container-image.md). A debug APK or desktop hot-reload run is not a release check.
+   help rather than guessing a task. A debug APK or desktop hot-reload run is not a release check.
 4. Smoke-test the packaged server against PostgreSQL, including configuration, migrations,
    readiness and SIGTERM. Run the packaged app against it on each shipped platform.
 5. Document the artifact, deployment command, required secrets and rollback procedure. Keep

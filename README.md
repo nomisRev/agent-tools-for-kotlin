@@ -9,16 +9,8 @@ tack                                      # the verbs
 tack init <directory> <name> [--web] [--link]
 ```
 
-See [AGENTS.md](AGENTS.md) for the layout and the checks.
-
-## Reference projects
-
-The [Gavel KMP application](examples/gavel) and [Tally web application](examples/tally)
-preserve the experiments at revisions `48b5dc8` and `3dc74d9`. Paths such as
-`app/shared/test` in skills about Gavel are relative to its example directory.
-Each example has its own `project.yaml` and `tack.toml`. From that directory run
-`tack skills sync` to install its selected skills, then `tack build all`.
-The [evidence matrix](verification/EVIDENCE.md) records which targets have been exercised.
+See [AGENTS.md](AGENTS.md) for the layout and the checks. The Gradle plugin
+`io.github.nomisrev.dev-tools` lives in [gradle-plugin](gradle-plugin/README.md).
 
 ## Targeted checks
 
@@ -41,9 +33,13 @@ tack test --inspect --module api --name receipt --lines 0
 The module defaults to the root. The dependency can also be a Maven coordinate or
 a version-catalog alias. Inspection uses the project's Gradle wrapper or an installed Gradle.
 `tack test --inspect` reads existing XML across test tasks, including custom build directories.
-Direct Gradle callers can opt into quiet test summaries with
-`--init-script <tack>/libexec/gradle-inspection/inspect-test.init.gradle.kts`.
-The scripts derive from agent-tools-for-kotlin revision `814f912` under Apache-2.0.
+
+Tack adds nothing to the build. It passes its own init scripts, whose tasks carry a `tack`
+prefix, so the answers are the same in a project that applies the
+[Gradle plugin](gradle-plugin/README.md) and in one that does not. The plugin is for
+direct Gradle callers: `jarSearch`, `klibSearch`, `inspectTest` and a quiet test summary.
+Both come from the sources in `gradle-plugin/src`; `gradle-plugin/generate-init-scripts`
+writes the init scripts.
 
 For a dependency resolution question, find the consumer's resolvable configuration and
 inspect selection on that configuration. For a producer in the same build, inspect its

@@ -25,6 +25,5 @@ workflow, not a pre-verified hosting template.
 |---|---|
 | loading configuration, handling secrets, limits, CORS or wire compatibility | [configuration-and-security](references/configuration-and-security.md) |
 | setting up CI, release artifacts or smoke tests, or shipping iOS or web | [ci-and-release](references/ci-and-release.md) |
-| building or publishing the server's container image | [container-image](references/container-image.md) |
 | changing the schema for a deployed system, or adding an outbox or background worker | [migrations-and-background](references/migrations-and-background.md) |
 | adding health checks, logging, metrics, alerts or shutdown tests | [operational-signals](references/operational-signals.md) |

@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-12-03T14:00:17+00:00",
+  "checked_at": "2026-12-08T09:08:56+00:00",
   "host": "Darwin/arm64",
   "kotlin_tests_passed": 25,
   "checks": [
@@ -47,6 +47,12 @@
     },
     {
       "command": [
+        "verification/test-gradle-plugin"
+      ],
+      "output": "=== GRADLE PLUGIN: 18 cases passed"
+    },
+    {
+      "command": [
         "verification/test-stack"
       ],
       "output": "=== STACK: 17 cases passed"
@@ -55,7 +61,7 @@
       "command": [
         "verification/test-formatter"
       ],
-      "output": "............\n----------------------------------------------------------------------\nRan 12 tests in 1.187s\n\nOK"
+      "output": "............\n----------------------------------------------------------------------\nRan 12 tests in 0.561s\n\nOK"
     },
     {
       "command": [
@@ -86,24 +92,28 @@
   ],
   "inputs": {
     "bin/tack": "145dba07f215014c1ba4a3355cdd5b6dad630fe835308acfd09c494d97190d4a",
+    "gradle-plugin/generate-init-scripts": "ad1677e31a624f75cd9b17fb525db70d27e0c41622b59ef67d3c0373415689d8",
+    "gradle-plugin/src/main/kotlin/devtools/DevToolsPlugin.kt": "324fc7e358d653cd8fdbcdef7cf5bef6a02ea4d021a71685a43cfefe5d299360",
+    "gradle-plugin/src/main/kotlin/jarsearch/JarSearchTask.kt": "74ee4c3ab09f1824d6e6e7d57f4f6cace65be8fa60af349c48c66824b6b544a9",
+    "gradle-plugin/src/main/kotlin/klib/KlibSearchTask.kt": "efa0a1e662858b96d92f611ecaea766ced4103f871e4022488388f831c4ff321",
+    "gradle-plugin/src/main/kotlin/testreport/InspectTestTask.kt": "2e044eec47395842d8ca9f12b0cde2c43025450056176c0312057d462d144776",
+    "gradle-plugin/src/main/kotlin/testreport/TestFailureListener.kt": "148bf461abd914ce7e4064425292be15c0bd6522222dd590ae0eb4ac24354a35",
     "kotlin": "855436c4b4222f57c561e7bfe2f7f223bd72710d0f52a101883434ecbf05b089",
     "kotlin-2.5.module-template.yaml": "74fa4a07d2a3791a8b5c69fdb8f2baa98ec0c0f0b8f72397dc818c21c7e27b96",
     "libexec/__pycache__/workflow-metricscpython-315.pyc": "71c78a4fe5ba1d7e1414454b7c974bc234c9aa8e218841c830b1205ebae42b5d",
-    "libexec/.DS_Store": "0b3708e767fb892995d6f2efb126ea9847ca1cebc552a175bec7d41f3f46f542",
     "libexec/build": "018036c5f3b3cf1ceec62d969f7dbb4a8081e75ff045aeff71cc308c9f37810b",
     "libexec/config": "d773b9f57e10506019f48af0bd8e44b5a1e53660175003589e8aae9a7055bae5",
     "libexec/dep": "33fdf0934882c9f4d22e29dfe5b4304cf4cf2c04e7bac961a6fb60229ab7b745",
     "libexec/device": "628443f8d1f56f228730e296edab1418fd1fb50a2c2551ace617ec148dd1f236",
     "libexec/fmt": "724829d6c7aa3eba2c48cc815b7c169fd088806b2b210edf503f2436b3494c82",
     "libexec/gradle": "189115bd1d54bc96006185b91c4bd2e60d442ddad60e345589f7e59c79859ecc",
-    "libexec/gradle-inspection/inspect-test.init.gradle.kts": "4e781e39c7779a11e39e6c5148916e32aa164fe2e5cb24ee15e172d31fbd6387",
-    "libexec/gradle-inspection/jar-search.init.gradle.kts": "197ca55427380a1f7065b3b6fc488511b8318ff0087ddd82217692834227a374",
-    "libexec/gradle-inspection/klib.init.gradle": "987de67bcc5198a18e9b82d561c37eaba3f3855099d82a62a86e1ea6aafa749f",
-    "libexec/gradle-inspection/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "libexec/gradle-inspection/inspect-test.init.gradle.kts": "400cfefec24f91a715f6a5c9c425c4085cc9f8f5120765762d8e7acb393d5699",
+    "libexec/gradle-inspection/jar-search.init.gradle.kts": "40d978fdfb06a57ca06a772b56803e35eba3bcd226d2e06c0bf97c71bda7c836",
+    "libexec/gradle-inspection/klib-search.init.gradle.kts": "4d57933ce1a83542c7f28f17466a414159e44f00a243b235031460e8530dfc6a",
     "libexec/ide": "45fde79abc58919c8954bffccbc08d8e65dc29b61d59e0530f9dbaffabf5b000",
     "libexec/ij": "46ac354cfb42606465cb1ab8ab01fb03a613aa4d3b3bed6a2a675ef78ca0025d",
     "libexec/init": "d4df6099fa12d629cb4faf0540e43b50ab5f70089a33c3a3e5c33f7f2b167e4d",
-    "libexec/klib": "f0d6b6a0bce207dd8cb8fb690d667e809c431c623f8cbc02fb3d9d1a82d63b74",
+    "libexec/klib": "cb9782a1365f6390ec11266470ee6d8d51bb0eac4234308ddacffd8fe388c92e",
     "libexec/ktfmt.sha256": "a19ef0db273e35c28226afe7035a7c090b2965fc611f4873ef365866e1affc33",
     "libexec/ktfmt.version": "ecc415608f496aa4312f4a24122d0b7f242f909cce14eedeb4eea40e1cdb1ffa",
     "libexec/skills": "1283d7e64ae2d024b0911016d77da1431c00427a776fcc61fc2e5225efef740d",
@@ -165,10 +175,11 @@
     "verification/probe/test/TestReport.kt": "2dbea34c86c80cf8ec02685009e3d052994b652fde2f387a2115d1cdb5d20603",
     "verification/probe/test/UpdateTest.kt": "9f864d92028721ba18ee3f4bc1a32a794035391f7dbb7ebdd3091fcddca79936",
     "verification/project.yaml": "1d3e4c5e804535241dc931b817ecd9f3c12096ecb5d23b73f8e7203e05db2740",
-    "verification/record-evidence": "721d8e24639f547bebfa6acd251bb3cca13c040c52c6a54f15478addaea852c6",
+    "verification/record-evidence": "a1eb522b719505129bcd256a6fe6e8ab9ea22ef16e6a096eabe0a567c1120547",
     "verification/test-formatter": "7c8585b02a8e6b357bb73600236563a226422829c872e53813ff8628e3f87d4d",
     "verification/test-gradle": "f25dcc33a94d8a6742d65869df4402772ce3765e629c7a892c48f08e9b8b32bc",
-    "verification/test-gradle-inspection": "8ba5e2514c68b81f0c7450839213b5bad7ddce347a49615b51e79ee5aea9ccb5",
+    "verification/test-gradle-inspection": "50990bcf938d35046f6c4543f6dceb11dc4d3c2a22c70d20a16f4af7486f0170",
+    "verification/test-gradle-plugin": "2e3dfd6f99075612407d87b5a9bc7866076e4405f91e397683441b22bc6ea5c4",
     "verification/test-ide": "2f960ce9f265ec1683092ed34c8f92a2880f828a5d2bbc5d5e7d98a53b264a75",
     "verification/test-install": "612ed1aecc7e5c997a4df5810374129c2f3af96d733fa0a39fb81e60c513010c",
     "verification/test-runner": "a2148932c1d04d5acdf4b0a85dac9b9f8c1dd38b4940b25a41fa1a287bd2490b",
