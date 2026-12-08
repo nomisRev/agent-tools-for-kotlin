@@ -32,14 +32,11 @@ ktfmt 0.65 parsed all 150 tracked regular Kotlin files on 2026-11-16, including 
 gate's full value classes, companion blocks/extensions, context parameters and both
 destructuring forms, plus the app's explicit backing fields. Formatting temporary copies and
 checking them again succeeded. The whole tree was then formatted in one commit of its own
-(2026-11-16, listed in `.git-blame-ignore-revs`; its build and test run is in
-[the baseline evidence](../verification/evidence/2026-11-16-ktfmt-baseline/checks.log)). From
+(2026-11-16, listed in `.git-blame-ignore-revs`). From
 then on a change formats the files it touches with `tack fmt format <paths>`, and `tack fmt check` is
 clean before a commit (AGENTS.md, "Done means"). There is no hook or CI gate yet.
 
-Dated results and reproducible compatibility probes are in the
-[2026-11-16 quality review](../verification/evidence/2026-11-16-code-quality/checks.txt),
-linked from the [evidence matrix](../verification/EVIDENCE.md).
+The [evidence matrix](../verification/EVIDENCE.md) lists what the checks in this repository cover.
 
 When upgrading, update both the version and digest from the same official release, run the
 wrapper tests, and repeat the full-source compatibility and idempotence checks. The formatter's

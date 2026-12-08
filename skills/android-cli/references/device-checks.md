@@ -2,11 +2,9 @@
 
 Applies when you decide or report what a device must show, and what was verified.
 
-**Verified here:** the checks below with `tack device` on the emulator `amper-37` (API 37),
-against the real server: `verification/evidence/2026-11-15-android-loopback/` (`device-checks.log`
-is the transcript), and for the stored session
-`verification/evidence/2026-11-15-session-persistence/device.log`. **Not verified:** a physical
-device over USB.
+**Verified in the reference application (2026-11-15):** the checks below with `tack device` on the
+emulator `amper-37` (API 37), against the real server, and the stored session. **Not verified:** a
+physical device over USB.
 
 These are the things only a device shows; each is a short `tack device` chain:
 
