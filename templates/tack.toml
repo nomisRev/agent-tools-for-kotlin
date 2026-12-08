@@ -1,0 +1,38 @@
+# What tack needs to know about this application (see `tack stack --help`).
+
+# Packs or single skills (`tack skills` lists them); `tack skills sync` after changing this.
+<!--compose-->
+skills = ["testballoon", "arrow", "api", "toolchain", "server", "spine", "exposed-postgres", "compose-app", "workflow"]
+<!--/compose-->
+<!--web-->
+skills = ["testballoon", "arrow", "api", "toolchain", "server", "exposed-postgres", "compose-html", "workflow"]
+<!--/web-->
+
+[stack]
+services = "compose.yaml"
+
+[stack.run.server]
+<!--compose-->
+command = ["./kotlin", "run", "-m", "server"]
+<!--/compose-->
+<!--web-->
+command = ["./kotlin", "run", "-m", "server", "--no-compose-hot-reload"]
+prepare = ["scripts/bundle"]      # the browser bundle, built before each start
+<!--/web-->
+env = { @UPPER@_ENV = "dev" }     # the development server: application-dev.yaml
+port = 8080
+ready = "http://localhost:{port}/ready"
+<!--compose-->
+
+[stack.run.desktop]
+optional = true
+after = ["server"]
+command = ["./kotlin", "run", "-m", "desktop", "--compose-hot-reload"]
+attach = ["tack", "ui", "start"]
+ready = ["tack", "ui", "connected"]
+detach = ["tack", "ui", "stop"]
+timeout = 300
+
+[device]
+package = "@NAME@.android"
+<!--/compose-->

@@ -1,0 +1,99 @@
+#!/bin/sh
+# tack workflow-metrics on fixed transcripts: usage and calls are counted once, a compound call's
+# output goes to its first operation, roles come from the spawn, slices end at a record call
+# capped by their commit, the note's quality lines are read, and a snapshot is never overwritten.
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d); trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+repo=$work/repo claude=$work/claude codex=$work/codex
+mkdir -p "$repo/.workflow" "$claude/main/subagents" "$codex/2026/11/16"
+cases=0
+fail() { echo "FAILED $1"; [ -n "$2" ] && printf '%s\n' "$2"; exit 1; }
+expect() { # description, jq condition, file in the snapshot
+  jq -e -s "$2" "$work/out/$3" >/dev/null || fail "$1: $2" "$(cat "$work/out/$3")"
+  cases=$((cases + 1))
+}
+
+# A repository with one slice commit at 10:00:30 and a note; the record call comes much later (10:30).
+git -C "$repo" init -q && git -C "$repo" config user.email t@t && git -C "$repo" config user.name t
+echo a > "$repo/A.kt" && git -C "$repo" add A.kt && GIT_COMMITTER_DATE=2026-11-16T10:00:30Z git -C "$repo" commit -q -m 'Slice one'
+echo b > "$repo/B.kt" && git -C "$repo" add B.kt && GIT_COMMITTER_DATE=2026-11-16T12:10:05Z git -C "$repo" commit -q -m 'Slice two'
+cat > "$repo/.workflow/state.json" <<'EOF'
+{"sessions":[{"id":"slice-three","recorded_at":"2026-11-16T12:30:00+00:00","note":"Outcome: third fixture.\nKind: pattern (planned: pattern)"},{"id":"slice-two","recorded_at":"2026-11-16T12:10:00+00:00","note":"Outcome: second fixture.\nReview: no correctness defect; one gap.\nKind: ui (planned: ui)\nReview: 3 findings (0 major, 3 minor); fixed 3\nRepairs: 0\nStop-the-line: 0"},{"id":"slice-one","recorded_at":"2026-11-16T10:30:00+00:00","note":"Outcome: fixture.\nKind: pattern (planned: pattern)\nAgents: server implementer sonnet; reviewer opus-5.5\nReview: 2 findings (1 major, 1 minor); fixed 2\nRepairs: 1 (server: test failed twice)\nStop-the-line: 0\nChecks on final tree (orchestrator): tb server 0 failed 3 passed\nNot run: device check"}]}
+EOF
+
+printf '| Period | From | Change |\n|---|---|---|\n| P0 | start | none |\n| P1 | `abc`, 2026-11-16T09:00:00Z | a tool |\n| P2 | `def`, 2026-11-16T10:45:00Z | another |\n' > "$repo/.workflow/MEASUREMENT.md"
+
+usage='"usage":{"input_tokens":10,"cache_read_input_tokens":1000,"cache_creation_input_tokens":100,"output_tokens":50}'
+line() { printf '%s\n' "$1" >> "$2"; }
+m=$claude/main.jsonl
+# Request r1: two content blocks, each line repeating the usage; the second block is a compound shell call.
+line '{"type":"assistant","timestamp":"2026-11-16T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-fable-5-2","content":[{"type":"text","text":"x"}],'"$usage"'}}' "$m"
+line '{"type":"assistant","timestamp":"2026-11-16T10:00:01Z","requestId":"r1","message":{"id":"m1","model":"claude-fable-5-2","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"cat server/A.kt | grep x | head -5"}}],'"$usage"'}}' "$m"
+line '{"type":"user","timestamp":"2026-11-16T10:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"'"$(printf '%01000d' 0)"'"}]}}' "$m"
+# Request r2 spawns an implementer.
+line '{"type":"assistant","timestamp":"2026-11-16T10:00:10Z","requestId":"r2","message":{"id":"m2","model":"claude-fable-5-2","content":[{"type":"tool_use","id":"t2","name":"Agent","input":{"subagent_type":"implementer","description":"Server layer","prompt":"brief"}}],'"$usage"'}}' "$m"
+line '{"type":"user","timestamp":"2026-11-16T10:00:20Z","toolUseResult":{"agentId":"sub1"},"message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"done"}]}}' "$m"
+# Request r3 records the slice: later than the commit, so the slice ends at the commit + 15 s.
+line '{"type":"assistant","timestamp":"2026-11-16T10:30:00Z","requestId":"r3","message":{"id":"m3","model":"claude-fable-5-2","content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"tack workflow record --session slice-one --note-file n.md"}}],'"$usage"'}}' "$m"
+line '{"type":"user","timestamp":"2026-11-16T10:30:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","content":"{}"}]}}' "$m"
+# A second session records slice two 5 s before its commit; slice one's older commit is not its cap.
+o=$claude/other.jsonl
+line '{"type":"assistant","timestamp":"2026-11-16T12:00:00Z","requestId":"r10","message":{"id":"m10","model":"claude-fable-5-2","content":[{"type":"text","text":"x"}],'"$usage"'}}' "$o"
+line '{"type":"assistant","timestamp":"2026-11-16T12:10:00Z","requestId":"r11","message":{"id":"m11","model":"claude-fable-5-2","content":[{"type":"tool_use","id":"t11","name":"Bash","input":{"command":"tack workflow record --session slice-two --note-file n.md"}}],'"$usage"'}}' "$o"
+# The same session records slice three later, with no commit of its own.
+line '{"type":"assistant","timestamp":"2026-11-16T12:20:00Z","requestId":"r12","message":{"id":"m12","model":"claude-fable-5-2","content":[{"type":"text","text":"x"}],'"$usage"'}}' "$o"
+line '{"type":"assistant","timestamp":"2026-11-16T12:30:00Z","requestId":"r13","message":{"id":"m13","model":"claude-fable-5-2","content":[{"type":"tool_use","id":"t13","name":"Bash","input":{"command":"tack workflow record --session slice-three --note-file n.md"}}],'"$usage"'}}' "$o"
+# A resumed transcript that copies r1 and its tool call: counted once.
+head -2 "$m" > "$claude/resumed.jsonl"
+# The implementer's transcript, linked by its meta file.
+s=$claude/main/subagents/agent-sub1.jsonl
+echo '{"agentType":"implementer","description":"Server layer","toolUseId":"t2"}' > "$claude/main/subagents/agent-sub1.meta.json"
+line '{"type":"assistant","timestamp":"2026-11-16T10:00:12Z","requestId":"s1","message":{"id":"n1","model":"claude-sonnet-5-5","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"tack build server | tail -3"}}],"usage":{"input_tokens":5,"cache_read_input_tokens":0,"cache_creation_input_tokens":2000,"output_tokens":20}}}' "$s"
+line '{"type":"user","timestamp":"2026-11-16T10:00:15Z","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"ok"}]}}' "$s"
+
+# An older spawn: general-purpose, its role only in the description.
+echo '{"agentType":"general-purpose","description":"Slice 7.4 session persistence","toolUseId":"t9"}' > "$claude/main/subagents/agent-sub2.meta.json"
+line '{"type":"assistant","timestamp":"2026-11-16T10:00:13Z","requestId":"s2","message":{"id":"n2","model":"claude-fable-5-2","content":[{"type":"text","text":"x"}],"usage":{"input_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}' "$claude/main/subagents/agent-sub2.jsonl"
+
+# A Codex rollout: two requests, one token count repeated; one exec call that runs two commands.
+c=$codex/2026/11/16/rollout-x.jsonl
+line '{"type":"session_meta","timestamp":"2026-11-16T11:00:00Z","payload":{"id":"cx1","cwd":"'"$repo"'","source":"cli"}}' "$c"
+line '{"type":"turn_context","timestamp":"2026-11-16T11:00:00Z","payload":{"model":"gpt-6.1-sol"}}' "$c"
+line '{"type":"event_msg","timestamp":"2026-11-16T11:00:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300},"last_token_usage":{"input_tokens":300,"cached_input_tokens":200,"output_tokens":7}}}}' "$c"
+line '{"type":"event_msg","timestamp":"2026-11-16T11:00:02Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":300},"last_token_usage":{"input_tokens":300,"cached_input_tokens":200,"output_tokens":7}}}}' "$c"
+line '{"type":"response_item","timestamp":"2026-11-16T11:00:03Z","payload":{"type":"custom_tool_call","call_id":"k1","name":"exec","input":"text(await tools.exec_command({cmd:\"tack test server UsersTest\"}));\ntext(await tools.exec_command({cmd:\"sed -n 1,20p A.kt\"}));"}}' "$c"
+line '{"type":"response_item","timestamp":"2026-11-16T11:00:09Z","payload":{"type":"custom_tool_call_output","call_id":"k1","output":"Process exited with code 0\nok"}}' "$c"
+line '{"type":"event_msg","timestamp":"2026-11-16T11:00:10Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":700},"last_token_usage":{"input_tokens":400,"cached_input_tokens":300,"output_tokens":9}}}}' "$c"
+
+run() { "$root/bin/tack" workflow-metrics snapshot --repo "$repo" --claude-dir "$claude" --codex-dir "$codex" --out "$work/out" "$@"; }
+run >/dev/null || fail "snapshot exit $?"
+
+expect "one request per requestId across blocks and transcripts" '[.[] | select(.vendor == "anthropic")] | length == 9' requests.jsonl
+expect "Claude usage counted once" '[.[] | select(.id == "r1")][0].context == 1110' requests.jsonl
+expect "Codex: a repeated token count is no request" '[.[] | select(.vendor == "openai")] | length == 2' requests.jsonl
+expect "Codex input includes its cached input" '[.[] | select(.vendor == "openai") | .context] == [300, 400]' requests.jsonl
+expect "a tool call copied into a resume counted once" '[.[] | select(.id == "t1")] | length == 1' tools.jsonl
+expect "compound call: output to the first operation only" '(map(select(.op == "cat"))[0] | .result_bytes == 1000 and .calls_first == 1) and (map(select(.op == "grep"))[0] | .result_bytes == 0 and .calls_any == 1)' ops.jsonl
+expect "Codex exec: both commands are operations of one call" '[.[] | select(.id == "codex:k1")][0] | .ops == ["tack test", "sed"] and .commands == 2' tools.jsonl
+expect "a filtered wrapper is flagged" '[.[] | select(.pattern == "wrapper_output_filtered" and .op == "tack build")] | length == 1' waste.jsonl
+expect "the role comes from the spawn" '[.[] | select(.agent == "main/sub1")][0] | .role == "implementer" and .role_source == "declared" and .models == {"claude-sonnet-5-5": 1}' agents.jsonl
+expect "a general-purpose spawn gets a role from its description, marked as a guess" '[.[] | select(.agent == "main/sub2")][0] | .role == "implementer" and .role_source == "inferred from description"' agents.jsonl
+expect "a subagent belongs to the slice it was spawned in" '[.[] | select(.slice == "slice-one")][0] | .subagents == 1 and .implementer_models == {"claude-sonnet-5-5": 1}' slices.jsonl
+expect "the slice ends at its commit + 15 s, not at the late record call" '[.[] | select(.slice == "slice-one")][0].end_boundary == "2026-11-16T10:00:45Z"' slices.jsonl
+expect "the late record request is outside the slice" '[.[] | select(.id == "r3")][0].slice != "slice-one"' requests.jsonl
+expect "slice totals add the requests once" '[.[] | select(.slice == "slice-one")][0] | .requests == 3 and .input_processed == 1110 + 1110 + 2005' slices.jsonl
+expect "quality lines are read from the note" '[.[] | select(.slice == "slice-one")][0] | .kind == "pattern" and .review_findings == 2 and .review_major == 1 and .review_fixed == 2 and .repairs == 1 and .first_pass == false and .stop_the_line == 0' slices.jsonl
+expect "a record call just before its commit keeps the slice's requests" '[.[] | select(.slice == "slice-two")][0] | .requests == 2 and .end_boundary == "2026-11-16T12:10:00Z"' slices.jsonl
+expect "a commit just after its record call is that slice's" '[.[] | select(.slice == "slice-two")][0].commits | length == 1' slices.jsonl
+expect "a later slice of the session does not take it" '[.[] | select(.slice == "slice-three")][0] | .commits == [] and .requests == 2' slices.jsonl
+expect "the last Review line counts, not a prose one above it" '[.[] | select(.slice == "slice-two")][0] | .review_findings == 3 and .review_fixed == 3' slices.jsonl
+expect "Codex cost uses its price and the cached rate" '[.[] | select(.vendor == "openai")][0].est_usd == ((100 * 2 + 200 * 0.1 + 7 * 10) / 1e6)' requests.jsonl
+expect "a slice is labelled with the period it started in" '[.[] | select(.slice == "slice-one")][0].period == "P1"' slices.jsonl
+expect "a request after a tooling change is in the next period" '[.[] | select(.id == "codex:cx1:1")][0].period == "P2"' requests.jsonl
+expect "the dedup counts are reported" '.[0].dedup | .claude_request_in_other_transcript == 2 and .claude_usage_repeated_per_content_block == 1 and .codex_token_count_repeated == 1' manifest.json
+
+run >/dev/null 2>&1 && fail "a second snapshot into the same directory was written"
+cases=$((cases + 1))
+"$root/bin/tack" workflow-metrics compare "$work/out" "$work/out" | grep -q '## kind: pattern' || fail "compare lists the kind"
+cases=$((cases + 1))
+echo "=== WORKFLOW METRICS: $cases cases passed"

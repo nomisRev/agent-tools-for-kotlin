@@ -1,0 +1,157 @@
+#!/bin/sh
+# Exercise the real tack dep, tack ij, tack ui and tack stack log against stand-ins: a toolchain and a
+# sources cache for dep, a curl that answers as IntelliJ's MCP server for ij, an MCP server on stdin
+# for tack ui, and a log file for tack stack. No IDE, app, toolchain or Docker is needed.
+# What is checked: answers are bounded and say what they left out, and a failure (no answer, a
+# JSON-RPC error, an MCP tool error, an unresolved module) is an exit status, never an "ok".
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d); trap 'tack ui stop 2>/dev/null; rm -rf "$work"' EXIT
+mkdir -p "$work/scripts" "$work/fake" "$work/bin"
+export TACK_ROOT="$work" PATH="$root/bin:$PATH"
+cd "$work" || exit 1
+cases=0
+
+check() { # name, expected exit code, expected text ('' for any), command...
+  name=$1 code=$2 text=$3; shift 3
+  output=$("$@" 2>&1); status=$?
+  [ "$status" -eq "$code" ] || { echo "FAILED $name: exit $status, expected $code"; echo "$output"; exit 1; }
+  [ -z "$text" ] || echo "$output" | grep -qF -- "$text" || { echo "FAILED $name: output lacks '$text'"; echo "$output"; exit 1; }
+  cases=$((cases + 1))
+}
+lacks() { # name, text that must not be in the last output
+  echo "$output" | grep -qF -- "$2" && { echo "FAILED $1: output has '$2'"; echo "$output"; exit 1; }
+  cases=$((cases + 1))
+}
+
+# --- tack dep: a toolchain that resolves one library, whose sources jar declares 25 overloads.
+printf 'modules:\n  - api\n' > project.yaml; mkdir -p api; echo 'product: jvm/lib' > api/module.yaml
+cat > kotlin <<'EOF'
+#!/bin/sh
+case "$*" in
+  *'-m bad'*) echo "module bad does not exist"; exit 1 ;;
+  'show dependencies -m api -p iosSimulatorArm64 --scope compile --exclude-tests') echo '+--- org.example:lib-iossimulatorarm64:1.0' ;;
+  'show dependencies'*) echo '+--- org.example:lib:1.0'; echo '+--- org.example:other:2.0' ;;
+  compose-hot-reload-mcp-server) exec sh fake/mcp-server ;;
+esac
+EOF
+chmod +x kotlin
+mkdir -p src-lib/example cache/.m2.cache/org/example/lib/1.0
+i=1; while [ $i -le 25 ]; do echo "fun many(a$i: Int) = Unit"; i=$((i + 1)); done > src-lib/example/Many.kt
+(cd src-lib && zip -q -r "$work/cache/.m2.cache/org/example/lib/1.0/lib-1.0-sources.jar" example)
+export KOTLIN_TOOLCHAIN_CACHE="$work/cache"
+check "dep help includes native inspection" 0 'dep klib --help' tack dep --help
+check "dep find is bounded by default" 0 '... 5 more' tack dep find many
+check "dep -n sets the bound" 0 '... 22 more' tack dep find many -n 3
+check "dep --all prints every line" 0 'a25: Int' tack dep find many --all
+lacks "dep --all leaves nothing out" '... '
+check "dep grep is bounded too" 0 '... 23 more' tack dep grep 'Unit' -n 2
+check "dep list matches text" 0 'org.example:other:2.0' tack dep list other
+check "dep list scopes the resolver to the main simulator compilation" 0 'org.example:lib-iossimulatorarm64:1.0' tack dep list -m api -p iosSimulatorArm64 --scope compile --exclude-tests
+lacks "scoped list omits the other configuration" 'org.example:other:2.0'
+check "scoped result carries the resolver scope" 0 'module=api platform=iosSimulatorArm64 scope=compile exclude-tests' tack dep list -m api -p iosSimulatorArm64 --scope compile --exclude-tests
+check "unscoped list still reads the original cache" 0 'org.example:other:2.0' tack dep list
+check "source lookup identifies JVM scope" 0 'common/JVM source JARs' tack dep find many
+check "source lookup refuses a simulator claim" 2 'apply to dep list' tack dep find many -p iosSimulatorArm64
+check "dep without a match" 1 "no match for 'nothing'" tack dep find nothing
+check "dep src lists the unpacked files" 0 'example/Many.kt' tack dep src lib
+check "dep refuses a bad -n" 2 '-n wants a number' tack dep find many -n x
+check "dep: an unresolvable module fails" 2 'cannot resolve bad' tack dep list -m bad
+
+# --- tack ij: curl answers as IntelliJ; each tool's answer is fake/ij-<tool> (absent: no answer).
+cat > bin/curl <<'EOF'
+#!/bin/sh
+headers= body=
+while [ $# -gt 0 ]; do case "$1" in -D) headers=$2; shift 2 ;; -d) body=$2; shift 2 ;; *) shift ;; esac; done
+[ -n "$headers" ] && printf 'HTTP/1.1 200 OK\r\nMcp-Session-Id: fake\r\n' > "$headers"
+case "$body" in
+  *'"initialize"'*) echo 'data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"IntelliJ IDEA"}}}' ;;
+  *'"tools/call"'*) tool=$(printf '%s' "$body" | jq -r .params.name); [ -f "$FAKE/ij-$tool" ] && sed 's/^/data: /' "$FAKE/ij-$tool" ;;
+esac
+exit 0
+EOF
+chmod +x bin/curl
+export FAKE="$work/fake" IJ_MCP_PORT=1
+answer() { # tool, text of the answer, [error] -> what the fake IDE answers
+  jq -cn --arg t "$2" --argjson e "${3:-false}" '{jsonrpc: "2.0", id: 2, result: ({content: [{type: "text", text: $t}]} + (if $e then {isError: true} else {} end))}' > "fake/ij-$1"
+}
+mkdir -p src; printf 'package a\n\nfun placeBid() = Unit\n' > src/A.kt
+ij() { PATH="$work/bin:$PATH" tack ij "$@"; }
+answer search_symbol '{"items":[{"filePath":"src/A.kt","startLine":3,"endLine":3}]}'
+check "ij symbol found exits 0" 0 'src/A.kt:3: fun placeBid' ij symbol placeBid
+answer search_symbol '{"items":[{"filePath":"src/A.kt","startLine":3,"endLine":3}],"more":true}'
+check "ij symbol says there are more" 0 '... more matches' ij symbol placeBid
+answer search_symbol '{"items":[]}'
+check "ij symbol not found exits 1" 1 "no declaration named 'placeBid'" ij symbol placeBid
+answer search_symbol 'Index is not ready' true
+check "ij: an MCP tool error is a failure" 2 'ij: search_symbol: Index is not ready' ij symbol placeBid
+echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"bad params"}}' > fake/ij-search_symbol
+check "ij: a JSON-RPC error is a failure" 2 'ij: search_symbol: bad params' ij symbol placeBid
+rm fake/ij-search_symbol
+check "ij: no answer is a failure" 2 'no answer from IntelliJ' ij symbol placeBid
+answer analyze_calls 'No callable symbol found for symbolFqn `x(...)`.' true
+check "ij callers: a tool error is a failure" 2 'No callable symbol found' ij callers x
+answer analyze_calls '└─ + placeBid()   [filePath="src/A.kt"]'
+check "ij callers prints the hierarchy" 0 'src/A.kt' ij callers placeBid
+answer get_symbol_info '{"documentation":""}'
+check "ij info: an empty answer resolves nothing" 1 'nothing resolves at src/A.kt:3:placeBid' ij info src/A.kt:3:placeBid
+answer get_symbol_info '{"symbolInfo":{"declarationFile":"src/A.kt","declarationLine":3},"documentation":"fun placeBid()"}'
+check "ij info prints where it is declared" 0 'declared: src/A.kt:3' ij info src/A.kt:3:placeBid
+answer lint_files '{"items":[]}'
+check "ij problems: clean" 0 '0 errors in 1 files' ij problems src/A.kt
+answer lint_files '{"items":[{"filePath":"src/A.kt","problems":[{"line":3,"column":5,"severity":"ERROR","description":"Unresolved reference"}]}]}'
+check "ij problems: an error fails" 1 'src/A.kt:3:5: error: Unresolved reference' ij problems src/A.kt
+answer lint_files '{"items":[{"filePath":"src/A.kt","problems":[],"timedOut":true}]}'
+check "ij problems: a file not analysed is not clean" 1 'NOT ANALYSED' ij problems src/A.kt
+answer lint_files '{"items":[],"more":true}'
+check "ij problems: an incomplete batch is not clean" 1 'a batch came back incomplete' ij problems src/A.kt
+answer lint_files 'still indexing'
+check "ij problems: an answer without results is a failure" 2 'This is not a clean result' ij problems src/A.kt
+answer lint_files 'File not found: src/A.kt' true
+check "ij problems: a tool error is a failure" 2 'ij: lint_files: File not found' ij problems src/A.kt
+
+# --- tack ui: ./kotlin compose-hot-reload-mcp-server is a stand-in that answers each tool from fake/ui-<tool>.
+cat > fake/mcp-server <<'EOF'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | jq -r '.id // empty'); [ -n "$id" ] || continue
+  case $(printf '%s' "$line" | jq -r .method) in
+    initialize) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
+    tools/call) tool=$(printf '%s' "$line" | jq -r .params.name)
+      if [ -f "fake/ui-$tool" ]; then jq -c --argjson id "$id" '. + {jsonrpc: "2.0", id: $id}' "fake/ui-$tool"
+      else echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"unknown tool $tool\"}}"; fi ;;
+  esac
+done
+EOF
+ui_answer() { # tool, text, [error]
+  jq -cn --arg t "$2" --argjson e "${3:-false}" '{result: ({content: [{type: "text", text: $t}]} + (if $e then {isError: true} else {} end))}' > "fake/ui-$1"
+}
+ui_answer get_semantic_tree '{"id":1,"children":[{"id":2,"testTag":"submit","text":"Sign in"}]}'
+ui_answer click 'clicked'
+check "ui: the server starts" 0 'MCP server started' tack ui start
+check "ui tree" 0 'submit | Sign in' tack ui tree
+check "ui click accepted" 0 'ok: click submit' tack ui click submit
+ui_answer click 'Node 2 is not clickable' true
+check "ui click: a tool error is a failure" 1 'ui: click: Node 2 is not clickable' tack ui click submit
+lacks "ui click: no ok after a tool error" 'ok: click'
+echo '{"error":{"code":-32602,"message":"nodeId is required"}}' > fake/ui-click
+check "ui click: a JSON-RPC error is a failure" 1 'ui: click: nodeId is required' tack ui click submit
+check "ui call: an unknown tool is a failure" 1 'unknown tool nothing' tack ui call nothing
+check "ui wait: a missing node fails with the screen" 1 'submit | Sign in' tack ui wait missing 1
+ui_answer get_semantic_tree 'No window is open' true
+check "ui wait: says why the screen could not be read" 1 'ui: get_semantic_tree: No window is open' tack ui wait submit 1
+tack ui stop
+
+# --- tack stack log: a server log of 100 lines, three of them errors.
+mkdir -p build/run
+printf '[stack.run.server]\ncommand = ["true"]\n[stack.run.desktop]\ncommand = ["true"]\noptional = true\n' > tack.toml
+i=1; while [ $i -le 100 ]; do if [ $((i % 40)) -eq 0 ] || [ $i -eq 7 ]; then echo "line $i ERROR boom"; else echo "line $i ok"; fi; i=$((i + 1)); done > build/run/server.log
+check "stack log: the last 40 lines" 0 '60 earlier lines left out' tack stack log server
+check "stack log: ends with the last line" 0 'line 100 ok' tack stack log server
+check "stack log -g counts the matches" 0 '3 of 100 lines match /ERROR/' tack stack log server -g ERROR
+check "stack log -g -n bounds the matches" 0 '... 1 earlier lines left out' tack stack log server -g ERROR -n 2
+check "stack log -n 0 prints all" 0 'line 1 ok' tack stack log server -n 0
+lacks "stack log -n 0 leaves nothing out" 'left out'
+check "stack log -g without a match" 1 '0 of 100 lines match' tack stack log server -g nothing
+check "stack log of a log not written yet" 1 'no log at build/run/desktop.log' tack stack log desktop
+check "stack log of an unknown name" 2 'usage: tack stack log' tack stack log database
+
+echo "=== TOOLS: $cases cases passed"

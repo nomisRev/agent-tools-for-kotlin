@@ -1,0 +1,41 @@
+#!/bin/sh
+# Verify session deduplication, review thresholds, stale checkpoints and concurrent updates.
+root=$(cd "$(dirname "$0")/.." && pwd)
+store=$(mktemp -d); trap 'rm -rf "$store"' EXIT
+echo '{"review_every":5}' > "$store/config.json"
+note=$store/note.md; report=$store/report.md
+echo 'Outcome: test. Evidence: fixture. Friction: none observed.' > "$note"
+echo 'No workflow change justified; evidence reviewed.' > "$report"
+run() { "$root/bin/tack" workflow --store "$store" "$@"; }
+expect() { # description, jq condition on the output, command...
+  description=$1 condition=$2; shift 2
+  output=$(run "$@") || { echo "FAILED $description: exit $?"; exit 1; }
+  printf '%s\n' "$output" | jq -e "$condition" >/dev/null || { echo "FAILED $description: $condition"; printf '%s\n' "$output"; exit 1; }
+}
+refuse() { # description, command...
+  description=$1; shift
+  run "$@" >/dev/null 2>&1; code=$?
+  [ "$code" -eq 2 ] || { echo "FAILED $description: exit $code, expected 2"; exit 1; }
+}
+
+expect "nothing due at the start" '.review_due | not' status
+for _ in 1 2 3; do expect "the same session counts once" '.recorded_sessions == 1' record --session s1 --note-file "$note"; done
+for i in 2 3 4 5; do run record --session "s$i" --note-file "$note" >/dev/null & done; wait
+expect "five concurrent and repeated records make a due batch" '.review_due and .pending_sessions == 5' status
+stale=$(run status | jq -r .batch)
+printf 'Updated evidence changes the review checkpoint.\nSecond line with a "quote" and a back\\slash.\n' > "$note"
+expect "an updated note is kept" '.recorded_sessions == 5' record --session s1 --note-file "$note"
+refuse "a stale batch token" reviewed --batch "$stale" --report-file "$report"
+current=$(run status | jq -r .batch)
+# A later session must not be accidentally acknowledged by this review.
+expect "a sixth session is recorded" '.recorded_sessions == 6' record --session s6 --note-file "$note"
+expect "the review leaves the later session pending" '.pending_sessions == 1 and (.review_due | not)' reviewed --batch "$current" --report-file "$report"
+refuse "the same review twice" reviewed --batch "$current" --report-file "$report"
+[ -s "$store/reviews/$current.md" ] || { echo "FAILED: no review report written"; exit 1; }
+expect "a reviewed session stays reviewed" '.pending_sessions == 1' record --session s1 --note-file "$note"
+refuse "an empty session id" record --session '' --note-file "$note"
+: > "$store/empty.md"; refuse "an empty note" record --session s7 --note-file "$store/empty.md"
+echo '{"review_every":0}' > "$store/config.json"
+refuse "an invalid interval" status
+[ ! -d "$store/.lock.d" ] || { echo "FAILED: lock left behind"; exit 1; }
+echo 'Workflow checks passed: threshold, deduplication, concurrent writes, stale/repeated acknowledgements, validation'

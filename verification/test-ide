@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export TACK_ROOT="$work" PATH="$work:$root/bin:$PATH"
+mkdir issues
+cat > ide <<'EOF'
+#!/bin/sh
+test -s build/tack/ide-attempts.jsonl || exit 99
+if [ ! -f ready ]; then echo 'host did not answer: permission denied opening launch log' >&2; exit 2; fi
+case "$*" in
+  'search --query DEBUG --path issues') echo '0 matches (indexed, complete) in issues'; echo '"DEBUG": 2 files in scope ignoring case, 13 outside' ;;
+  'search --query DEBUG --path issues --ignore-case') printf 'issues/log.md\n3:debug logging\nissues/editor.md\n7:Debugger UI\n2 matches (indexed, complete)\n' ;;
+  *) exit 98 ;;
+esac
+EOF
+chmod +x ide
+result=0
+tack ide search --query DEBUG --path issues > out 2>&1 || result=$?
+test "$result" = 2
+grep -Fq 'permission denied' out
+grep -Fq 'exit_code=2' out
+attempt=$(sed -n 's/^tack ide attempt=\([^ ]*\) .*/\1/p' out)
+touch ready
+tack ide --retry-of "$attempt" search --query DEBUG --path issues > out 2>&1
+for expected in 'case-sensitive' 'case-insensitive' 'issues/log.md' '3:debug logging' 'issues/editor.md' '7:Debugger UI' 'exit_code=0'; do grep -Fq "$expected" out; done
+tack ide attempts > report
+grep -Fq '2 attempts, 1 failed, 1 succeeded, 1 retries, 0 pending' report
+grep -Fq 'exit=2 permission' report
+grep -Fq "retry-of=$attempt" report
+echo '=== IDE: launch failure, correlated retry and scoped candidates passed'

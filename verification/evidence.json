@@ -1,0 +1,192 @@
+{
+  "checked_at": "2026-12-08T09:08:56+00:00",
+  "host": "Darwin/arm64",
+  "kotlin_tests_passed": 25,
+  "checks": [
+    {
+      "command": [
+        "verification/prepare"
+      ],
+      "output": ""
+    },
+    {
+      "command": [
+        "verification/check-skills"
+      ],
+      "output": "32 skills: metadata and local links valid"
+    },
+    {
+      "command": [
+        "verification/test-runner"
+      ],
+      "output": "94 runner cases passed; root, fixture and copyable wrappers match"
+    },
+    {
+      "command": [
+        "verification/test-tools"
+      ],
+      "output": "=== TOOLS: 51 cases passed"
+    },
+    {
+      "command": [
+        "verification/test-ide"
+      ],
+      "output": "=== IDE: launch failure, correlated retry and scoped candidates passed"
+    },
+    {
+      "command": [
+        "verification/test-gradle"
+      ],
+      "output": "=== GRADLE: 43 cases passed"
+    },
+    {
+      "command": [
+        "verification/test-gradle-inspection"
+      ],
+      "output": "=== GRADLE INSPECTION: 11 cases passed"
+    },
+    {
+      "command": [
+        "verification/test-gradle-plugin"
+      ],
+      "output": "=== GRADLE PLUGIN: 18 cases passed"
+    },
+    {
+      "command": [
+        "verification/test-stack"
+      ],
+      "output": "=== STACK: 17 cases passed"
+    },
+    {
+      "command": [
+        "verification/test-formatter"
+      ],
+      "output": "............\n----------------------------------------------------------------------\nRan 12 tests in 0.561s\n\nOK"
+    },
+    {
+      "command": [
+        "verification/test-workflow"
+      ],
+      "output": "Workflow checks passed: threshold, deduplication, concurrent writes, stale/repeated acknowledgements, validation"
+    },
+    {
+      "command": [
+        "verification/test-workflow-metrics"
+      ],
+      "output": "=== WORKFLOW METRICS: 25 cases passed"
+    },
+    {
+      "command": [
+        "verification/test-install"
+      ],
+      "output": "install: 66 cases passed"
+    },
+    {
+      "command": [
+        "bin/tack",
+        "test",
+        "probe"
+      ],
+      "output": "=== TESTS probe: 0 failed, 25 passed"
+    }
+  ],
+  "inputs": {
+    "bin/tack": "145dba07f215014c1ba4a3355cdd5b6dad630fe835308acfd09c494d97190d4a",
+    "gradle-plugin/generate-init-scripts": "ad1677e31a624f75cd9b17fb525db70d27e0c41622b59ef67d3c0373415689d8",
+    "gradle-plugin/src/main/kotlin/devtools/DevToolsPlugin.kt": "324fc7e358d653cd8fdbcdef7cf5bef6a02ea4d021a71685a43cfefe5d299360",
+    "gradle-plugin/src/main/kotlin/jarsearch/JarSearchTask.kt": "74ee4c3ab09f1824d6e6e7d57f4f6cace65be8fa60af349c48c66824b6b544a9",
+    "gradle-plugin/src/main/kotlin/klib/KlibSearchTask.kt": "efa0a1e662858b96d92f611ecaea766ced4103f871e4022488388f831c4ff321",
+    "gradle-plugin/src/main/kotlin/testreport/InspectTestTask.kt": "2e044eec47395842d8ca9f12b0cde2c43025450056176c0312057d462d144776",
+    "gradle-plugin/src/main/kotlin/testreport/TestFailureListener.kt": "148bf461abd914ce7e4064425292be15c0bd6522222dd590ae0eb4ac24354a35",
+    "kotlin": "855436c4b4222f57c561e7bfe2f7f223bd72710d0f52a101883434ecbf05b089",
+    "kotlin-2.5.module-template.yaml": "74fa4a07d2a3791a8b5c69fdb8f2baa98ec0c0f0b8f72397dc818c21c7e27b96",
+    "libexec/__pycache__/workflow-metricscpython-315.pyc": "71c78a4fe5ba1d7e1414454b7c974bc234c9aa8e218841c830b1205ebae42b5d",
+    "libexec/build": "018036c5f3b3cf1ceec62d969f7dbb4a8081e75ff045aeff71cc308c9f37810b",
+    "libexec/config": "d773b9f57e10506019f48af0bd8e44b5a1e53660175003589e8aae9a7055bae5",
+    "libexec/dep": "33fdf0934882c9f4d22e29dfe5b4304cf4cf2c04e7bac961a6fb60229ab7b745",
+    "libexec/device": "628443f8d1f56f228730e296edab1418fd1fb50a2c2551ace617ec148dd1f236",
+    "libexec/fmt": "724829d6c7aa3eba2c48cc815b7c169fd088806b2b210edf503f2436b3494c82",
+    "libexec/gradle": "189115bd1d54bc96006185b91c4bd2e60d442ddad60e345589f7e59c79859ecc",
+    "libexec/gradle-inspection/inspect-test.init.gradle.kts": "400cfefec24f91a715f6a5c9c425c4085cc9f8f5120765762d8e7acb393d5699",
+    "libexec/gradle-inspection/jar-search.init.gradle.kts": "40d978fdfb06a57ca06a772b56803e35eba3bcd226d2e06c0bf97c71bda7c836",
+    "libexec/gradle-inspection/klib-search.init.gradle.kts": "4d57933ce1a83542c7f28f17466a414159e44f00a243b235031460e8530dfc6a",
+    "libexec/ide": "45fde79abc58919c8954bffccbc08d8e65dc29b61d59e0530f9dbaffabf5b000",
+    "libexec/ij": "46ac354cfb42606465cb1ab8ab01fb03a613aa4d3b3bed6a2a675ef78ca0025d",
+    "libexec/init": "d4df6099fa12d629cb4faf0540e43b50ab5f70089a33c3a3e5c33f7f2b167e4d",
+    "libexec/klib": "cb9782a1365f6390ec11266470ee6d8d51bb0eac4234308ddacffd8fe388c92e",
+    "libexec/ktfmt.sha256": "a19ef0db273e35c28226afe7035a7c090b2965fc611f4873ef365866e1affc33",
+    "libexec/ktfmt.version": "ecc415608f496aa4312f4a24122d0b7f242f909cce14eedeb4eea40e1cdb1ffa",
+    "libexec/skills": "1283d7e64ae2d024b0911016d77da1431c00427a776fcc61fc2e5225efef740d",
+    "libexec/stack": "c344ea45aaad0d71dcd709c9e7ab1d026930c1b012e7ef275ec07eb25a96c0b3",
+    "libexec/test": "86c127efe81fcc3c6bd4a7b63d6cd6ff53676adb444136847cf978bbf15c9fe0",
+    "libexec/ui": "fda5992cdc8a38825355023ef4a9e137d8e929da98ebcc87fc00cd8895a56f9c",
+    "libexec/workflow": "22a68f4566490f3d1b68a4afd104fdaaba6b05bdd3ead5c49ca9d8e8e04df28e",
+    "libexec/workflow-metrics": "b9cbe44785e13b93a828b6f9dbde9722aa1e9e879587a0d8994e9bcc27373cdf",
+    "skills/api-requests-responses/assets/Update.kt": "cd138e29661494dce75fc79a877e3c00546add1acafd1180c02cd709325c9c50",
+    "skills/compose-html-ssr/assets/browser": "7c4d7d614c23d3139e7a8aefa241abc0daf6817e63611ceae0febc6c8e9d4ae3",
+    "skills/compose-html-ssr/assets/browser.mjs": "ddf6de1886c44b8392c6a8f95c09ad8f5d6d5075becaf0ba3aa6ebb5cbcd9fc4",
+    "skills/compose-html-ssr/assets/bundle": "1afa113144c2b525b75d24284db7b137a133b863049c57e4ace6a346579c01a7",
+    "skills/compose-html-ssr/assets/compose-html.module-template.yaml": "cef52440e129d9ead8f74dbb63c9827dd0d75cc39e8a3ce79e71ae919afff73a",
+    "skills/compose-html-ssr/assets/ComposeDocumentContent.kt": "74a906ec2d43dfe4c86216ac525c86f79e30a692865598caa3a70d9f3c2f5d45",
+    "skills/compose-html-ssr/assets/package.json": "26696f79d9113cfe38907a100e8a440d77b6d9fd112faa2603071059da4d964d",
+    "skills/compose-html-ssr/assets/Page.kt": "757fa28dbf1b56233100ef528aa0d0232bdb2260cc346af141fe60f9399ad160",
+    "skills/compose-mvi-presenters/assets/Calls.kt": "47b8aefaf5eee88deda816c8f8c369c3ef2ee3389c8cf955f61723898f8051a3",
+    "skills/compose-mvi-presenters/assets/Presenter.kt": "9a2e584069516c17b1a0efe05d9a7f08ec4912dff74b563d7ea29815b42d139d",
+    "skills/compose-mvi-presenters/SKILL.md": "0640faacbe694f98f20cffabbfc0876d3ed7f6720e7f3b394bf0aad2bf32bfa6",
+    "skills/exposed-queries/assets/Contention.kt": "444b917fb3b2071f45942ab1b3221839bb1f44987ff4c6884111bb39e6aac6e6",
+    "skills/exposed-tables/assets/Database.kt": "b743a3a92560cccd888be50420f71aec826c5f59f3e8faeaff74bc3afb5f03b1",
+    "skills/exposed-tables/assets/Persistence.kt": "5d2e6d6be088bdcf874992cca5a4e3a365be6be9ad54226538ec380810c73113",
+    "skills/ktor-service-lifecycle/assets/compose.yaml": "bde64591e50f06f2a03725f4acbabfc563baab19ac43a1480e92ceb5651bbd66",
+    "skills/ktor-service-lifecycle/assets/Dependencies.kt": "2a4a6a74f55f150bfcce0f3dfeecaa6376b12cfa630caf53f07ca7344674a7d7",
+    "skills/postgres-testcontainers/assets/Harness.kt": "5488e7bd92f6597d67bf3661e45a02f150c155839c8ddfe4be6807aa11b8f5be",
+    "skills/spine-client/assets/ApiClient.kt": "863ae1685ed1fb4d19310e8c0fac66d6886b089ce21a1d91b9adb7def3369c38",
+    "skills/testballoon-tests/assets/TestReport.kt": "57f626bd1108c7e9ddce7264115d985c9d6f45e3006b57404426aaa13b0470d9",
+    "skills/validated-values/assets/Validation.kt": "5661c670377320d89b6c329e8243c647bf10cebc8f759adbf7502f9aa48a6fb1",
+    "templates/AGENTS.md": "475d325c9e4ffb85c1a90e695a09f327683410ff70cb920f2cc0d806a339c9c7",
+    "templates/codex-config.toml": "bd3e32ba9599cf70eee96d9919edfff9184103eb003b878ad3effd33ed5e0cde",
+    "templates/DECISIONS.md": "a2380bba2caa98213a516cdbc1e0d9dd5faae29b34b4cd7a1d9a312dc1c89abf",
+    "templates/gitignore": "692321d79a8c82ea4346baab634faf9e933ee836e37b6a38c49ee4112fc95173",
+    "templates/idecli": "491fa857e65f643101d01e0e0050a078991bd60449e45e0a08dc615cb2aad1a6",
+    "templates/mcp.json": "3153df02a4c7e07fc43ee960c6f797a77e9a0abb6dbb7b203d42c1a1470b838f",
+    "templates/tack.toml": "a6b7bb7a35c51aeede651754d68fb854e5130ce766cc44e084526eea5d282b7c",
+    "templates/workflow-config.json": "591408f922179bb0c7b018778c3202d81e9fcf6c259d4efd610d654976ec0ea0",
+    "templates/workflow-measurement.md": "bde761da83f78eaacc79e62fdc12fac79c786a0a32885cf4ed17594f344765e5",
+    "vendor/kotlin-tooling-kotlin-toolchain-plugin-authoring/LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+    "vendor/kotlin-tooling-kotlin-toolchain-plugin-authoring/references/examples.md": "fbadc3b768150d8dbcc3cf7484d07853b516ae2d71cfff3e21574175de40635f",
+    "vendor/kotlin-tooling-kotlin-toolchain-plugin-authoring/SKILL.md": "ff5cf4de344a0643ecca5679f4462431faf8d98436fbe16a885807cb46e773ef",
+    "verification/check-skills": "f40b6f7ed27690146b809622c084c445941e3d60d7190398adbeb30ae46c1da3",
+    "verification/libs.versions.toml": "0f572dd8a57a7de51a4763c46f1ba8778975c29b096d719c86fb72011a52a89e",
+    "verification/prepare": "41d390cab5b43516a357391b1378f000fc94616b908fa4bc5723c2a32f83784b",
+    "verification/probe/module.yaml": "28d5faecd0521cc28154338afb028da1e34c172c3e0d44d7c65b72cc1f382141",
+    "verification/probe/resources/db/migration/V1__probe.sql": "7546cf1ccd70cfd339aeb9ba851ec20e4a115d81ab1d8e4902bd7532a0e29c2d",
+    "verification/probe/src/Env.kt": "ffe7e5812a1f6231e86cbfe5f3d91db152e71c4dddae030943e5b8cf1df39dc3",
+    "verification/probe/src/gate/CompanionA.kt": "350240710fbd8947f64ea00aa66ebf2583b1dbf36acef4b6e63f4930ef222779",
+    "verification/probe/src/gate/Contexts.kt": "22b506155f410e5b13786657aba6198ffca96444a3df7e830e31d98018ca94d2",
+    "verification/probe/src/gate/Destructuring.kt": "ee55dc5adb675a784b30840300e0d87741faa4e46d1ac96e20bd3e9751524dd6",
+    "verification/probe/src/gate/ValueClasses.kt": "e5b1f5d5e527be4fd8d49bec56bd59dc052de17560f79a92b6fc4a8a57be551b",
+    "verification/probe/src/PresenterSupport.kt": "30ae5fb0c197636615a11af8d872af99c068e1b8e49546fc15ee9970af0a128c",
+    "verification/probe/src/SignUpExample.kt": "f261e750e4fcbc5008a27bca8fba038d0d0b09698570cdd617ecb7692da741e3",
+    "verification/probe/test/CallsTest.kt": "f193e067fb0206ab13b6f2fa6c9851ed9b3698dd7374ab899a21cd6af74c75c0",
+    "verification/probe/test/ContentionTest.kt": "2f08b10b54ef50baa96fbf2f0db0f8bcf386ff08cb4f8a84f324f507b79a35c6",
+    "verification/probe/test/DatabaseTest.kt": "41152001dd569e1792ec89465a578d6d41a41b31d081c3240f72c61715d0cfda",
+    "verification/probe/test/GateTest.kt": "7579f3b868f27c5f5c449ae70c5eccdb24740a15b39cf52c1ceb4200ee9534cd",
+    "verification/probe/test/PresenterTest.kt": "ab212ac0001141d5f99ec69a4f9084b9d326864d90ed5368ba9906614f03610d",
+    "verification/probe/test/Raised.kt": "dbc6c6bca0470e6805b9cd9afbd84b62d0cc858b3777d58c4b0c53ef1788085a",
+    "verification/probe/test/TestReport.kt": "2dbea34c86c80cf8ec02685009e3d052994b652fde2f387a2115d1cdb5d20603",
+    "verification/probe/test/UpdateTest.kt": "9f864d92028721ba18ee3f4bc1a32a794035391f7dbb7ebdd3091fcddca79936",
+    "verification/project.yaml": "1d3e4c5e804535241dc931b817ecd9f3c12096ecb5d23b73f8e7203e05db2740",
+    "verification/record-evidence": "a1eb522b719505129bcd256a6fe6e8ab9ea22ef16e6a096eabe0a567c1120547",
+    "verification/test-formatter": "7c8585b02a8e6b357bb73600236563a226422829c872e53813ff8628e3f87d4d",
+    "verification/test-gradle": "f25dcc33a94d8a6742d65869df4402772ce3765e629c7a892c48f08e9b8b32bc",
+    "verification/test-gradle-inspection": "50990bcf938d35046f6c4543f6dceb11dc4d3c2a22c70d20a16f4af7486f0170",
+    "verification/test-gradle-plugin": "2e3dfd6f99075612407d87b5a9bc7866076e4405f91e397683441b22bc6ea5c4",
+    "verification/test-ide": "2f960ce9f265ec1683092ed34c8f92a2880f828a5d2bbc5d5e7d98a53b264a75",
+    "verification/test-install": "612ed1aecc7e5c997a4df5810374129c2f3af96d733fa0a39fb81e60c513010c",
+    "verification/test-runner": "a2148932c1d04d5acdf4b0a85dac9b9f8c1dd38b4940b25a41fa1a287bd2490b",
+    "verification/test-stack": "928d566a410a62ce4e1c182c142aca2c676e91281a4923ef8ba2af0085255cb8",
+    "verification/test-tools": "c4605e12e84a829fd84b7d1f0c8d6209b4d7d423bcf152f9f8eb3373bdfe60b4",
+    "verification/test-workflow": "56ac4a5b220adf02e7dc79a5b30a919e708c05368118e9d4c4c83b36c463da53",
+    "verification/test-workflow-metrics": "eb02480ad7c40a99cc84ccc2a6fa28cf25d20436dcb0eda6a3cf697193a6bf46"
+  },
+  "limits": "JVM fixture only; see EVIDENCE.md. Fingerprints do not imply every asset was executed."
+}

@@ -1,0 +1,25 @@
+#!/bin/sh
+# Build the browser bundle and copy it where the server serves it from.
+#
+#   scripts/bundle            the release bundle (smaller; what tack stack starts the server with)
+#   scripts/bundle debug      the debug bundle (faster to build, three times the size)
+#
+# The `browser` module compiles to browser.mjs, its two helper modules and browser.wasm. They go to
+# server/resources/static/, which is not committed; the server serves that directory at / and a
+# page loads /browser.mjs. A server that is running keeps the bundle it started with: restart it
+# (tack stack restart server runs this script first).
+
+cd "$(dirname "$0")/.." || exit 2
+case "${1:-release}" in
+  release) variant=release; task=Release ;;
+  debug) variant=debug; task=Debug ;;
+  *) sed -n '2,5p' scripts/bundle | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
+mkdir -p build/run
+./kotlin build -m browser -v "$variant" >build/run/bundle.log 2>&1 || { echo "bundle: the build failed:"; tail -15 build/run/bundle.log | cut -c1-300; exit 1; }
+output=build/tasks/_browser_buildWasmJsAppWasmJs$task
+[ -f "$output/browser.mjs" ] && [ -f "$output/browser.wasm" ] || { echo "bundle: no browser.mjs and browser.wasm in $output"; exit 1; }
+static=server/resources/static
+rm -rf "$static" && mkdir -p "$static"
+cp "$output"/browser*.mjs "$output/browser.wasm" "$static/" || exit 1
+echo "bundle: $variant, $(du -ck "$static"/* | tail -1 | cut -f1) kB in $static"

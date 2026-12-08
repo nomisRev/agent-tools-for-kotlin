@@ -1,0 +1,476 @@
+#!/usr/bin/env python3
+"""tack build and tack test for a Gradle project: the same outcome lines as for the Kotlin Toolchain.
+
+  tack build <module>... [-p platform]... [-w]
+  tack test <modules> [suite] [test] [-p platform] [-n runs] [-g regex] [-L | -F]
+
+A module is a Gradle project by its directory: `server`, `app/shared`; `.` is the root project and
+`all` every project of settings.gradle(.kts). Nothing is added to the build: the compiler's
+diagnostics are read from Gradle's output and the test results from the XML reports it writes.
+
+  build   runs `assemble`; with -p <platform> the main classes of that platform only. Test sources
+          are compiled by `tack test`.
+  test    runs `test`, or `<platform>Test` in a multiplatform module (jvm unless -p says otherwise).
+          A suite and a test name become Gradle's --tests filter, which TestBalloon's plugin honours.
+
+  test --inspect [--module name] [--name text] [--lines N] reads existing Gradle XML reports.
+
+Gradle's full output is in build/tack/<verb>.<module>.log.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+ROOT = Path(os.environ.get("TACK_ROOT") or os.getcwd())
+LOGS = Path("build/tack")
+DIAGNOSTIC = re.compile(r"^(e|w): (?:file://)?(/[^:]+):(\d+):(\d+):? (.*)$")
+
+
+def fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(2)
+
+
+def gradle(tasks, log):
+    wrapper = "./gradlew" if Path("gradlew").is_file() else "gradle"
+    LOGS.mkdir(parents=True, exist_ok=True)
+    with log.open("w") as out:
+        return subprocess.run([wrapper, "--console=plain", *tasks], stdout=out, stderr=subprocess.STDOUT).returncode
+
+
+def inspection(verb, args):
+    jar = verb == "dep"
+    parser = argparse.ArgumentParser(prog="tack dep jar" if jar else "tack test --inspect")
+    if jar:
+        parser.add_argument("dependency", help="configuration, catalog alias, coordinate, * or JAR path")
+        parser.add_argument("-m", "--module", default=".", help="Gradle project path")
+        parser.add_argument("--kind", choices=("all", "package", "type", "function", "top_level_function", "method", "bytecode"))
+        parser.add_argument("--query")
+        parser.add_argument("--configuration")
+        parser.add_argument("--limit", type=int)
+        parser.add_argument("--transitive", choices=("auto", "true", "false"))
+        for flag in ("include-non-public", "include-synthetic", "raw-signatures"):
+            parser.add_argument("--" + flag, action="store_true")
+    else:
+        parser.add_argument("--name", help="case-insensitive substring of the full test name")
+        parser.add_argument("--module")
+        parser.add_argument("--lines", type=int, help="stack trace lines per failure, 0 for all")
+    options = vars(parser.parse_args(args))
+    if jar:
+        module = options.pop("module").strip(":").replace("/", ":")
+        project = "" if module == "." else module
+        task = f":{project}:tackJarSearch" if project else ":tackJarSearch"
+        script = "jar-search"
+    else:
+        if options["lines"] is not None and options["lines"] < 0:
+            parser.error("--lines must be nonnegative")
+        task = ":tackInspectTest"
+        script = "inspect-test"
+    init = Path(__file__).with_name("gradle-inspection") / (script + ".init.gradle.kts")
+    wrapper = "./gradlew" if Path("gradlew").is_file() else "gradle"
+    command = [wrapper, "--console=plain", "--no-configuration-cache", "--init-script", str(init), "-q", task]
+    for key, value in options.items():
+        if value is not None and value is not False:
+            command.append("--" + key.replace("_", "-"))
+            if value is not True:
+                command.append(str(value))
+    outcome = "GRADLE JAR" if jar else "GRADLE REPORTS"
+    try:
+        status = subprocess.run(command).returncode
+    except OSError as error:
+        fail(f"{wrapper}: {error}")
+    print(f"=== {outcome}: {'ok' if status == 0 else 'FAILED'}")
+    sys.exit(status if status >= 0 else 128 - status)
+
+
+def projects():
+    """The directories of the projects settings.gradle(.kts) includes; the root alone when it includes none."""
+    settings = next((Path(name) for name in ("settings.gradle.kts", "settings.gradle") if Path(name).is_file()), None)
+    found = []
+    for line in settings.read_text().splitlines() if settings else []:
+        if line.lstrip().startswith("//") or "include" not in line or "includeBuild" in line:
+            continue
+        found += [path.strip(":").replace(":", "/") for path in re.findall(r"""["'](:?[\w:.-]+)["']""", line)]
+    return [path for path in found if Path(path).is_dir()] or ["."]
+
+
+def path_of(module):
+    return "" if module == "." else ":" + module.strip("/").replace("/", ":")
+
+
+def directory(module):
+    place = Path(module)
+    if not place.is_dir():
+        fail(f"no such module directory: {module} (modules: {' '.join(projects())})")
+    return place
+
+
+def multiplatform(module):
+    return any((directory(module) / "src" / name).is_dir() for name in ("commonMain", "jvmMain", "commonTest"))
+
+
+def target_task(module, platform, kmp_suffix, jvm_task):
+    if multiplatform(module):
+        return platform + kmp_suffix
+    if platform != "jvm":
+        fail(f"cannot select {platform} in {module}: no recognized multiplatform source layout")
+    return jvm_task
+
+
+def diagnostics(log):
+    """The compiler's errors and warnings as file:line:column: kind: message, once per location."""
+    seen, found = set(), []
+    for line in log.read_text(errors="replace").splitlines():
+        match = DIAGNOSTIC.match(line)
+        if not match:
+            continue
+        kind, file, row, column, message = match.groups()
+        try:
+            file = str(Path(file).relative_to(ROOT.resolve()))
+        except ValueError:
+            pass
+        location = f"{file}:{row}:{column}"
+        if location not in seen:
+            seen.add(location)
+            found.append((("error" if kind == "e" else "warning"), f"{location}: {'error' if kind == 'e' else 'warning'}: {message}"))
+    return found
+
+
+def went_wrong(log, limit=12):
+    """What Gradle says failed when it was not the compiler: the lines under "* What went wrong:"."""
+    lines = log.read_text(errors="replace").splitlines()
+    if "* What went wrong:" not in lines:
+        return lines[-20:]
+    start = lines.index("* What went wrong:") + 1
+    block = []
+    for line in lines[start:]:
+        if line.startswith("* Try:"):
+            break
+        if line.strip():
+            block.append(line)
+    return block[:limit]
+
+
+def bounded(lines, limit, what):
+    for line in lines[:limit]:
+        print(line[:400])
+    if len(lines) > limit:
+        print(f"... {len(lines) - limit} more {what}")
+
+
+# ---------------------------------------------------------------------------------------- build
+
+
+def build(args):
+    modules, platforms, warnings = [], [], False
+    while args:
+        argument = args.pop(0)
+        if argument == "-p" and args:
+            platforms.append(args.pop(0))
+        elif argument == "-w":
+            warnings = True
+        elif argument in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        elif argument.startswith("-"):
+            fail(f"unknown option: {argument}")
+        else:
+            modules.append(argument)
+    if not modules:
+        fail("usage: tack build <module>... [-p platform]... [-w]")
+    name = "+".join(module.replace("/", "-") for module in modules)
+    if modules == ["all"]:
+        modules = projects()
+    tasks = []
+    for module in modules:
+        if not platforms:
+            tasks.append(f"{path_of(module)}:assemble" if module != "." else "assemble")
+        for platform in platforms:
+            task = target_task(module, platform, "MainClasses", "classes")
+            tasks.append(f"{path_of(module)}:{task}")
+    suffix = ''.join('.' + p for p in platforms)
+    log = LOGS / f"build.{name}{suffix}.log"
+    status = gradle(tasks, log)
+    if platforms and status == 0:
+        observed = task_states(log.read_text(errors='replace'))
+        for task in tasks:
+            if task not in observed or observed[task] in ('SKIPPED', 'NO-SOURCE'):
+                fail(f"build not verified: {task} was {observed.get(task) or 'not observed'} (more: {log})")
+    found = diagnostics(log)
+    errors = [text for kind, text in found if kind == "error"]
+    warned = [text for kind, text in found if kind == "warning"]
+    if status == 0:
+        outcome = f"=== BUILD {name}: ok, {len(warned)} warnings"
+    else:
+        outcome = f"=== BUILD {name}: FAILED, {len(errors)} errors, {len(warned)} warnings"
+    if platforms:
+        outcome += f" [{', '.join(platforms)}]"
+    details = status != 0 or (warnings and warned)
+    if details:
+        print(outcome)
+    if status != 0:
+        bounded(errors, 30, "errors")
+        if not errors:
+            bounded(went_wrong(log), 12, "lines")
+            print(f"more: {log}   (Gradle's full output)")
+    if warnings:
+        bounded(warned, 30, "warnings")
+    print(outcome)
+    sys.exit(1 if status != 0 else 0)
+
+
+# ----------------------------------------------------------------------------------------- test
+
+
+class Result:
+    def __init__(self):
+        self.passed = self.skipped = 0
+        self.failed = []   # (suite, test, text)
+
+
+def task_states(log):
+    return dict(re.findall(r"^> Task (:[^\s]+)(?: ([A-Z-]+))?$", log, re.M))
+
+
+def report_files(module, task, log):
+    base = directory(module) / "build/test-results"
+    prefix = path_of(module) + ":"
+    observed = {}
+    for path, state in task_states(log).items():
+        project, _, name = path.rpartition(":")
+        if project + ":" == prefix:
+            observed[name] = state
+
+    # Kotlin's JS and Wasm aggregate tasks delegate to the configured test environments.
+    target = task.removesuffix("Test")
+    environments = [target + suffix for suffix in ("BrowserTest", "NodeTest", "D8Test")]
+    tasks = [name for name in environments if name in observed] or [task]
+    files = []
+    for name in tasks:
+        if name in observed and observed[name] not in ("SKIPPED", "NO-SOURCE"):
+            found = sorted((base / name).glob("*.xml"))
+            if not found:
+                return []
+            files.extend(found)
+    return files
+
+
+def results(files):
+    if not files:
+        return None
+    result = Result()
+    for file in files:
+        try:
+            suite = ET.parse(file).getroot()
+        except ET.ParseError as error:
+            fail(f"incomplete or invalid test report: {file}: {error}")
+        for case in suite.iter("testcase"):
+            if case.find("skipped") is not None:
+                result.skipped += 1
+                continue
+            problem = case.find("failure")
+            if problem is None:
+                problem = case.find("error")
+            if problem is None:
+                result.passed += 1
+                continue
+            # TestBalloon reports a suite as "suite_<qualified name>" and marks the target: "name[jvm]".
+            owner = case.get("classname", "").removeprefix("suite_").rsplit(".", 1)[-1]
+            name = re.sub(r"(\[\w+\]|\(\))$", "", case.get("name", ""))
+            text = (problem.get("message") or "") + "\n" + (problem.text or "")
+            result.failed.append((owner, name, text.strip()))
+    return result
+
+
+def failure_lines(text, limit=8):
+    """The message, then the frames that are not the test framework's or the JDK's."""
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    kept = []
+    for line in lines:
+        frame = line.strip().startswith("at ")
+        if frame and re.search(r"at (java\.|jdk\.|kotlin\.|kotlinx\.coroutines|org\.junit|org\.gradle|de\.infix\.testBalloon|worker\.)", line):
+            continue
+        if line not in kept:
+            kept.append(line)
+    return [f"  {line.strip()[:300]}" for line in kept[:limit]]
+
+
+def block(module, result, shown):
+    """The lines of one module's result; the first is the outcome."""
+    skipped = f", {result.skipped} skipped" if result.skipped else ""
+    lines = [f"=== TESTS {module}: {len(result.failed)} failed, {result.passed} passed{skipped}"]
+    for owner, name, text in result.failed[:20]:
+        lines.append(f"FAILED {owner}↘{name}")
+        lines += failure_lines(text)
+    if len(result.failed) > 20:
+        lines.append(f"... {len(result.failed) - 20} more failed tests")
+    if not result.failed and result.passed == 0:
+        lines.append(f"No test matched the pattern {shown}")
+    return lines
+
+
+def rerun(module, result, platform):
+    suites = {owner for owner, _, _ in result.failed}
+    if len(suites) != 1:
+        return None
+    suite = suites.pop()
+    on = f" -p {platform}" if platform else ""
+    if len(result.failed) == 1:
+        name = result.failed[0][1].replace("'", "'\\''")
+        return f"rerun: tack test {module} {suite} '{name}'{on}"
+    return f"rerun: tack test {module} {suite}{on}"
+
+
+def matches(pattern, files):
+    if not pattern:
+        return
+    try:
+        regex = re.compile(pattern)
+    except re.error:
+        fail(f"-g: not a valid regex: {pattern}")
+    found = []
+    for file in files:
+        if file.is_file():
+            found += [line for line in file.read_text(errors="replace").splitlines() if regex.search(line)]
+    print(f"--- {len(found)} lines match /{pattern}/{', first 40' if len(found) > 40 else ''}")
+    for line in found[:40]:
+        print(line[:400])
+
+
+def test(args):
+    positional, platform, runs, pattern, last = [], None, 1, None, None
+    usage = "usage: tack test <modules> [suite] [test] [-p platform] [-n runs] [-g regex] [-L | -F]"
+    while args:
+        argument = args.pop(0)
+        if argument == "-p" and args:
+            platform = args.pop(0)
+        elif argument == "-n" and args and args[0].isdigit() and int(args[0]) >= 1:
+            runs = int(args.pop(0))
+        elif argument == "-g" and args:
+            pattern = args.pop(0)
+        elif argument in ("-L", "-F"):
+            last = argument
+        elif argument in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        elif argument.startswith("-"):
+            fail(f"unknown option or missing value: {argument}\n{usage}")
+        else:
+            positional.append(argument)
+    if not positional or len(positional) > 3:
+        fail(usage)
+    suite = positional[1] if len(positional) > 1 else None
+    name = positional[2] if len(positional) > 2 else None
+    selected = None
+    if suite and suite != "*":
+        selected = f"*{suite}*"
+    if name:
+        selected = f"*{suite.strip('*')}*{name}*" if suite and suite != "*" else f"*{name}*"
+    shown = selected or "*"
+
+    if positional[0] == "all":
+        modules = [m for m in projects() if any((Path(m) / "src").glob("*[tT]est"))]
+        if not modules:
+            fail("no project of settings.gradle(.kts) has a test source directory")
+    else:
+        modules = positional[0].split(",")
+
+    overall, failed_modules = 0, []
+    for module in modules:
+        label = module.replace("/", "-")
+        task = target_task(module, platform or 'jvm', 'Test', 'test')
+        if platform:
+            label += '.' + platform
+        log = LOGS / f"test.{label}.log"
+        kept = LOGS / f"test.{label}.failed.log"
+
+        if last:
+            source = kept if last == "-F" else log
+            if not source.is_file():
+                fail(f"no log of an earlier {'failed ' if last == '-F' else ''}run: {source}")
+            print(f"=== LOG {module}: {source}")
+            matches(pattern, [source])
+            continue
+
+        failed_runs, counts = 0, {}
+        for run in range(1, runs + 1):
+            tasks = [f"{path_of(module)}:{task}"]
+            if selected:
+                tasks += ["--tests", selected]
+            if runs > 1:
+                tasks.append("--rerun")
+            status = gradle(tasks, log)
+            text = log.read_text(errors="replace")
+            ran = status == 0 or "There were failing tests" in text or "No tests found for given includes" in text
+            reports = report_files(module, task, text)
+            result = results(reports) if ran and "No tests found for given includes" not in text else None
+            if "No tests found for given includes" in text:
+                result = Result()
+            if result is None:
+                lines = [f"=== TESTS {module}: none ran (pattern {shown})"]
+                errors = [entry for kind, entry in diagnostics(log) if kind == "error"]
+                lines += errors[:40] + ([f"{len(errors)} compilation errors"] if errors else went_wrong(log))
+                bad = True
+            else:
+                lines = block(module, result, shown)
+                bad = status != 0 or bool(result.failed) or result.passed == 0
+            if platform:
+                lines[0] += f" [{platform}: {task}]"
+            if bad:
+                failed_runs += 1
+                shutil.copyfile(log, kept)
+            if runs > 1:
+                print(f"run {run}: {lines[0]}")
+                for line in lines[1:]:
+                    if line.startswith("FAILED "):
+                        print(f"  {line}")
+                        counts[line] = counts.get(line, 0) + 1
+                continue
+            if len(lines) > 1 or pattern:
+                for line in lines:
+                    print(line)
+                matches(pattern, [log, *reports])
+            if result is not None and result.failed:
+                if any(file.parent.name != task for file in reports):
+                    # Aggregate tasks do not accept Gradle's --tests filter.
+                    hint = f"rerun: tack test {module} -p {platform or 'jvm'}"
+                else:
+                    hint = rerun(module, result, platform)
+                if hint:
+                    print(hint)
+                if re.search(r"Could not find a valid Docker environment|find a Docker environment failed", text + "".join(t for _, _, t in result.failed)):
+                    print("hint: Docker is not running; start it (docker info answers once it is up)")
+                selector = f' -p {platform}' if platform else ''
+                print(f"more: tack test {module}{selector} -F -g 'Caused by|Exception'   (the full output of this failed run)")
+            print(lines[0])
+        if runs > 1:
+            print(f"=== RUNS {module}: {failed_runs} of {runs} failed")
+            for line, count in sorted(counts.items(), key=lambda item: -item[1])[:20]:
+                print(f"{count:4d} {line}")
+        if failed_runs:
+            overall = 1
+            failed_modules.append(module)
+    if len(modules) > 1 and not last:
+        print(f"=== ALL: FAILED in {' '.join(failed_modules)}" if failed_modules else "=== ALL: ok")
+    sys.exit(overall)
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    verb, rest = sys.argv[1], sys.argv[2:]
+    if verb == "dep":
+        if rest[:1] == ["jar"]:
+            inspection(verb, rest[1:])
+        if rest in ([], ["-h"], ["--help"]):
+            print("Native library inspection: tack dep klib --help", flush=True)
+            inspection(verb, ["--help"])
+        fail("Gradle dependency inspection: tack dep jar --help or tack dep klib --help")
+    if verb == "test" and rest[:1] == ["--inspect"]:
+        inspection(verb, rest[1:])
+    build(rest) if verb == "build" else test(rest)

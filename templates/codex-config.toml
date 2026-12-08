@@ -1,0 +1,14 @@
+# The same server as .mcp.json, for Codex. The relative command needs Codex to start in the project root.
+[mcp_servers.compose-hot-reload]
+command = "./kotlin"
+args = ["compose-hot-reload-mcp-server"]
+startup_timeout_sec = 30
+
+# Subagent roles, the same as .claude/agents/ for Claude. A role without `model` uses the session's model.
+[agents.implementer]
+description = "Implements one layer or part of a planned slice by following existing code that the brief names. The default for contract, server and app agents whose work has a pattern in the project."
+config_file = "agents/implementer.toml"
+
+[agents.reviewer]
+description = "Reviews a finished slice's git diff with fresh context, before the orchestrator runs the final checks. Reads only; makes no edits."
+config_file = "agents/reviewer.toml"

@@ -1,0 +1,1 @@
+CREATE TABLE probe (id BIGINT PRIMARY KEY, value TEXT);

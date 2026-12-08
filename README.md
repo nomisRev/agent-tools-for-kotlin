@@ -1,161 +1,87 @@
-# Agent Tools For Kotlin
+# tack
 
-[![Maven Central](https://img.shields.io/maven-central/v/io.github.nomisrev/dev-tools-gradle-plugin?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.nomisrev/dev-tools-gradle-plugin)
+Gear for coding agents in Kotlin projects: a command, skills and agent roles shared by every
+project instead of copied into each.
 
-This repository aims to make coding agents more efficient with Kotlin/Gradle by fixing two common issues:
-
- - Searching dependency jars and their available types, functions, and members, imports, etc. See [JarSearchTask](src/main/kotlin/jarsearch/JarSearchTask.kt).
- - Inspecting tests results. See [InspectTestTask](src/main/kotlin/testreport/InspectTestTask.kt)
-
-It also tries to make working with Gradle more token efficient and thus works great with Gradle's `quiet` mode.
-The AGENTS.md below nudges the LLM/Agent to always specify `-q` flag to avoid Gradle's verbose output,
-this way the agent can almost always easily read the entire Gradle output even when using a small `-tail`.
-
-## Installation
-
-The plugin is published to Maven Central under the `io.github.nomisrev` group as the
-`io.github.nomisrev.dev-tools` Gradle plugin. Apply it to any Gradle module you want the
-`jarSearch` and `inspectTest` tasks in.
-
-### Using the `plugins {}` block (Kotlin DSL)
-
-```kotlin
-plugins {
-  id("io.github.nomisrev.dev-tools") version "0.0.1"
-}
+```sh
+ln -s "$PWD/bin/tack" ~/.local/bin/tack   # once per machine
+tack                                      # the verbs
+tack init <directory> <name> [--web] [--link]
 ```
 
-### Using the version catalog (`gradle/libs.versions.toml`)
+See [AGENTS.md](AGENTS.md) for the layout and the checks. The Gradle plugin
+`io.github.nomisrev.dev-tools` lives in [gradle-plugin](gradle-plugin/README.md).
 
-```toml
-[plugins]
-dev-tools = { id = "io.github.nomisrev.dev-tools", version = "0.0.1" }
+## Targeted checks
+
+Use `tack build <module> -p <platform>` or `tack test <module> -p <platform>` for a target-specific result. On Toolchain, an explicit build checks every requested module/platform pair against `show modules --fields=name,platforms`. A native build is not a simulator test or a device observation.
+
+`tack test all` selects modules, not every platform. On Toolchain, a module with only `test@…` sources requires an explicit platform. On Gradle, an unrecognized multiplatform layout cannot fall back to a JVM task for a non-JVM request. Tests read XML only for observed tasks (including Gradle cache hits), never as proof that a device was freshly exercised. Use `--inspect` for historical XML.
+
+Explicit targets have separate logs; pass the same `-p` when using `tack test -L` or `-F`. Logs are last-run diagnostics, not immutable evidence for simultaneous invocations on the same target.
+
+## Inspecting a Gradle project
+
+```sh
+tack dep jar compileClasspath -m services/api --kind method --query decode
+tack dep jar my-library -m services/api --kind type --query Receipt
+tack dep jar /tmp/library.jar --kind bytecode --query com.example.Receipt
+tack test --inspect --module api --name receipt --lines 0
 ```
 
-```kotlin
-plugins {
-  alias(libs.plugins.dev.tools)
-}
+`tack dep jar --help` lists query kinds and visibility, signature and transitive options.
+The module defaults to the root. The dependency can also be a Maven coordinate or
+a version-catalog alias. Inspection uses the project's Gradle wrapper or an installed Gradle.
+`tack test --inspect` reads existing XML across test tasks, including custom build directories.
+
+Tack adds nothing to the build. It passes its own init scripts, whose tasks carry a `tack`
+prefix, so the answers are the same in a project that applies the
+[Gradle plugin](gradle-plugin/README.md) and in one that does not. The plugin is for
+direct Gradle callers: `jarSearch`, `klibSearch`, `inspectTest` and a quiet test summary.
+Both come from the sources in `gradle-plugin/src`; `gradle-plugin/generate-init-scripts`
+writes the init scripts.
+
+For a dependency resolution question, find the consumer's resolvable configuration and
+inspect selection on that configuration. For a producer in the same build, inspect its
+outgoing variants to compare the offered attributes with the consumer's requirements.
+
+```sh
+./gradlew :consumer:resolvableConfigurations
+./gradlew :consumer:dependencyInsight --configuration <configuration> --dependency <group:name> --all-variants
+./gradlew :producer:outgoingVariants
 ```
 
-Make sure `mavenCentral()` is in the plugin/repository resolution, e.g. in `settings.gradle.kts`:
+`tack dep jar` labels an explicit file, a project configuration, or detached resolution.
+A detached lookup shows the API in a separately resolved dependency. A classpath fallback
+reports the configuration that provided its matches.
 
-```kotlin
-pluginManagement {
-  repositories {
-    gradlePluginPortal()
-    mavenCentral()
-  }
-}
+On Kotlin Toolchain, `tack dep list -m <module> -p <platform> --scope compile --exclude-tests`
+lists the coordinates for that platform's main compilation. To see the paths to one library,
+run `./kotlin show dependencies -m <module> -p <platform> --scope compile --filter <group:name>`.
+The default `dep list` spans all scopes including tests. Source search and `javap`
+inspect common/JVM source JARs and JVM bytecode respectively.
+
+## Inspecting a Kotlin/Native library
+
+```sh
+tack dep klib ./library.klib --query doubleValue
+tack dep klib org.jetbrains.kotlinx:kotlinx-coroutines-core -m shared -p iosSimulatorArm64 --query 'kotlinx.coroutines/delay('
 ```
 
-When running `./gradlew -q test` the plugin will also output a small summary of the test results.
-In case all tests pass:
-```console
-./gradlew -q build
+Set `KLIB` to the Kotlin/Native distribution's `bin/klib`, put it on `PATH`, or set
+`KONAN_HOME`. A path accepts a packed or unpacked library. A coordinate requires a module
+and target. Tack checks the binary's native target and uses `klib dump-abi` for literal queries.
+Omit `--query` to see library information. For a custom Gradle compilation, pass its
+resolvable `--configuration` explicitly.
 
-Ran 91 tests successfully in :test. 1 test ignored.`
-```
-When tests fail:
-```console
-./gradlew -q build
+## IDE CLI
 
-Failed tests in :test:
-  - suite_io.github.nomisrev.articles.ArticleRouteSuite > Boom!
+Use `tack ide search --path issues --query DEBUG` with the IDE CLI installed.
+A complete exact miss with one to three in-scope candidate files triggers a case-insensitive
+lookup in the same scope. The attempt ID and exit code go to stderr with the backend diagnostics.
+Pass `--retry-of <id>` before the command when retrying a failed launch.
+`tack ide attempts` reads the project's local journal. Each model-requested launch has one
+attempt with separate results for its backend calls. The IDE's own `ide analyze` report
+covers native invocations and hooks. Raw `ide` calls bypass Tack's journal.
 
-Run ./gradlew -q inspectTest --name "<test name>" to see the stack trace.
-
-93 tests completed, 1 failed, 1 skipped
-
-FAILURE: Build failed with an exception.
-
-* What went wrong:
-Execution failed for task ':test'.
-> There were failing tests. See the report at: file:///Users/simonvergauwen/Developer/ktor-arrow-example/build/reports/tests/test/index.html
-
-* Try:
-> Run with --scan to get full insights from a Build Scan (powered by Develocity).
-
-BUILD FAILED in 9s
-```
-
-## AGENTS.md
-
-## Gradle
-
-Always use `-q`/`--quiet` when running `./gradlew` commands to avoid noisy output.
-
-Prefer `./gradlew -q :module:test` over `./gradlew -q build`
-
-### Searching dependency jars
-
-Use the `jarSearch` Gradle task to inspect packages, types, and members in  resolved dependency jars.
-
-Run it with `-q` to keep output clean:
-
-```bash
-./gradlew -q jarSearch --dependency <spec> [options]
-```
-
-### `--dependency` (required)
-One of:
-- `*` or a configuration name — search every jar on that configuration
-- a Gradle coordinate `group:artifact[:version]`
-- a version-catalog alias (e.g. `arrow-core`)
-- a direct `.jar` path
-
-### Options
-- `--query <text>` — package, type, function, or method to look for
-- `--kind <all|package|type|function|top_level_function|method>` — default `all`
-  (`function`, `top_level_function`, and `method` require `--query`)
-- `--configuration <name>` — configuration to search/resolve against (default `compileClasspath`)
-- `--limit <n>` — max results per section (default `20`)
-- `--include-non-public` — include non-public members
-- `--include-synthetic` — include synthetic/compiler-generated members
-- `--raw-signatures` — print raw JVM descriptors
-- `--transitive <auto|true|false>` — transitive search mode (default `auto`)
-
-### Examples
-```bash
-# List packages/types in a catalog dependency
-./gradlew -q jarSearch --dependency arrow-core
-
-# Find a type
-./gradlew -q jarSearch --dependency arrow-core --kind type --query Either
-
-# Find methods matching a name
-./gradlew -q jarSearch --dependency "io.arrow-kt:arrow-core" --kind method --query fold
-```
-
-### Inspecting failing tests
-
-Use the `inspectTest` Gradle task to read failing tests straight from Gradle's
-JUnit XML reports (the `TEST-*.xml` files under each module's
-`build/test-results`). Run a test task first, then query the results; no
-intermediate file or external tooling is required.
-
-Run it with `-q` to keep output clean:
-
-```bash
-./gradlew -q inspectTest [options]
-```
-
-### Options
-- `--name <text>` — case-insensitive substring matched against the test name and full name. Omit to list every failing test.
-- `--module <name>` — only match failures from this Gradle module
-- `--lines <n>` — max stack-trace lines per failure; `0` shows the full trace (default `10`)
-
-### Examples
-```bash
-# List every failing test
-./gradlew -q inspectTest
-
-# Show stack traces for matching tests
-./gradlew -q inspectTest --name "should parse"
-
-# Restrict to a single module
-./gradlew -q inspectTest --name "should parse" --module app
-
-# Show the full stack trace
-./gradlew -q inspectTest --name "should parse" --lines 0
-```
+See [harness experiments](verification/experiments.md) for the next replays.

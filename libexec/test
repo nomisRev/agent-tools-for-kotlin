@@ -1,0 +1,214 @@
+#!/bin/sh
+# Run TestBalloon tests with the Kotlin Toolchain and print only the result.
+#
+#   tack test <modules> [suite] [test] [-p platform] [-n runs] [-g regex] [-L | -F]
+#
+#   tack test server                      every test of the module
+#   tack test server UsersTest            one suite
+#   tack test server UsersTest login      the tests of that suite whose name contains "login"
+#   tack test server '*' article          tests in any suite whose name contains "article"
+#   tack test api,server,shared           several modules, one result block each
+#   tack test all                         every module of project.yaml that has a test directory
+#   tack test api -p iosSimulatorArm64    another platform (multiplatform modules default to jvm)
+#   tack test shared -n 10                ten runs: one line per run, then which tests failed how often
+#   tack test server -g 'stream opened'   also print the log lines matching the regex (first 40)
+#   tack test server -L -g 'Caused by'    do not run: read the log of the last run again
+#   tack test server -F -g 'Caused by'    the same for the last failed run, kept until the next failure
+#
+# The result is the block that the module's FailureSummary report prints between "=== TESTS" and
+# "=== END". Everything else the run printed is in build/tb/<module>.log (with -n: <module>.<run>.log).
+# A module's first and last line are its outcome; after a failure the lines above the last say what
+# to run next (rerun:, hint:, more:). With several modules, the last line of all is "=== ALL: ok"
+# or the modules that failed. A pipe through head or tail still keeps the outcome.
+
+cd "${TACK_ROOT:?run through tack}" || exit 2
+# A Gradle project has its own backend; this file is the Kotlin Toolchain's.
+if [ ! -f project.yaml ] && { [ -f settings.gradle.kts ] || [ -f settings.gradle ]; }; then
+  exec "$TACK_HOME/libexec/gradle" test "$@"
+fi
+
+modules= suite= test= platform= runs=1 pattern_grep= last=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) [ $# -ge 2 ] && [ -n "$2" ] || { echo "-p requires a platform" >&2; exit 2; }
+        platform=$2; shift 2 ;;
+    -n) [ $# -ge 2 ] && [ "$2" -ge 1 ] 2>/dev/null || { echo "-n requires a number of runs" >&2; exit 2; }
+        runs=$2; shift 2 ;;
+    -g) [ $# -ge 2 ] && [ -n "$2" ] || { echo "-g requires a regex" >&2; exit 2; }
+        pattern_grep=$2; shift 2 ;;
+    -L) last=run; shift ;;
+    -F) last=failed; shift ;;
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "unknown option: $1" >&2; exit 2 ;;
+    *) if [ -z "$modules" ]; then modules=$1; elif [ -z "$suite" ]; then suite=$1;
+       elif [ -z "$test" ]; then test=$1; else echo "too many arguments" >&2; exit 2; fi; shift ;;
+  esac
+done
+[ -n "$modules" ] || { echo "usage: tack test <modules> [suite] [test] [-p platform] [-n runs] [-g regex] [-L | -F]" >&2; exit 2; }
+
+# TestBalloon selects tests by this pattern: the suite's qualified name, a separator, the test's name.
+pattern='*'
+[ -n "$suite" ] && [ "$suite" != '*' ] && pattern="*$suite*"
+[ -n "$test" ] && pattern="*${suite#\*}↘*$test*"
+shown=$pattern
+[ -n "$last" ] && shown="of that run"   # a log read again does not record its run's pattern
+
+entries=
+[ -f project.yaml ] && entries=$(sed -n 's/^ *- *//p' project.yaml)
+
+if [ "$modules" = all ]; then
+  modules=
+  for entry in $entries; do
+    for source in "$entry/test" "$entry"/test@*; do
+      [ -d "$source" ] || continue
+      if [ ! -d "$entry/test" ] && [ -z "$platform" ]; then
+        echo "$entry has only platform-specific tests; select a platform with -p" >&2; exit 2
+      fi
+      modules="$modules $(basename "$entry")"; break
+    done
+  done
+  [ -n "$modules" ] || { echo "no module of project.yaml has a test directory" >&2; exit 2; }
+else
+  modules=$(echo "$modules" | tr ',' ' ')
+fi
+
+# The compiler's diagnostics as "file:line:column: error: message", once per location (targets repeat them).
+diagnostics() {
+  awk '
+    function flush() { if (kind != "") print (loc == "" ? "-" : loc) ": " kind ": " msg; kind = "" }
+    { e = index($0, "╭─ ERROR: "); w = index($0, "╭─ WARNING: ") }
+    e || w {
+      flush(); kind = e ? "error" : "warning"; loc = ""; more = 1
+      msg = e ? substr($0, e + length("╭─ ERROR: ")) : substr($0, w + length("╭─ WARNING: ")); next
+    }
+    kind != "" && index($0, "│ → ") { loc = substr($0, index($0, "│ → ") + length("│ → ")); sub(/ \([^)]*\)$/, "", loc); more = 0; next }
+    kind != "" && index($0, "╰─") { flush(); next }
+    kind != "" && more { t = $0; sub(/^[^│]*│[ \t]*/, "", t); if (t != "") msg = msg " " t }
+    END { flush() }
+  ' "$1" | awk -F': (error|warning): ' '{ key = ($1 == "-") ? $0 : $1 } !seen[key]++'
+}
+
+report() { # module log
+  if grep -q '^=== TESTS' "$2"; then
+    if ! awk '/^=== TESTS/ { if (open || $0 !~ /^=== TESTS .+: [0-9]+ failed, [0-9]+ passed$/) exit 1; open=1 } /^=== END$/ { if (!open) exit 1; open=0 } END { if (open) exit 1 }' "$2"; then
+      echo "=== TESTS $1: incomplete or invalid test report (more: $2)"; return 1
+    fi
+    sed -n '/^=== TESTS/,/^=== END/p' "$2" | awk -v p="$platform" '/^=== TESTS/ && p { print $0 " [" p "]"; next } !/^=== END$/'
+    if grep -q '^=== TESTS .*: 0 failed, 0 passed' "$2"; then echo "No test matched the pattern $shown"; return 1; fi
+    if grep -qE '^=== TESTS .*: [1-9][0-9]* failed,' "$2"; then return 1; fi
+    return 0
+  fi
+  # The report never ran: a compilation error, no Docker, or a pattern that matches no test.
+  echo "=== TESTS $1: none ran (pattern $shown)"
+  errors=$(diagnostics "$2" | grep ': error: ')
+  if [ -n "$errors" ]; then
+    echo "$errors" | head -40
+    echo "$(echo "$errors" | wc -l | tr -d ' ') compilation errors"
+  elif grep -qE 'ERROR|→' "$2"; then
+    grep -E 'ERROR|→' "$2" | head -40
+  else
+    tail -40 "$2"
+  fi
+  return 1
+}
+
+matches() { # log
+  [ -n "$pattern_grep" ] || return 0
+  count=$(grep -cE -- "$pattern_grep" "$1")
+  echo "--- $count log lines match /$pattern_grep/$([ "$count" -gt 40 ] && echo ', first 40')"
+  grep -nE -- "$pattern_grep" "$1" | head -40 | cut -c1-400
+}
+
+# The next command for a failed run: the failed test again, or its suite when every named failure
+# is in one; nothing when some failures are unnamed or in several suites.
+rerun() { # module, block
+  r_named=$(printf '%s\n' "$2" | sed -n 's/^FAILED //p')
+  [ -n "$r_named" ] || return 0
+  r_count=$(printf '%s\n' "$2" | head -1 | sed -n 's/^=== TESTS .*: \([0-9]*\) failed.*/\1/p')
+  [ "$(printf '%s\n' "$r_named" | wc -l | tr -d ' ')" = "$r_count" ] || return 0
+  r_suites=$(printf '%s\n' "$r_named" | sed 's/↘.*//; s/.*\.//' | sort -u)
+  [ "$(printf '%s\n' "$r_suites" | wc -l | tr -d ' ')" = 1 ] || return 0
+  if [ "$r_count" = 1 ]; then
+    r_name=$(printf '%s\n' "$r_named" | sed 's/.*↘//' | sed "s/'/'\\\\''/g")
+    echo "rerun: tack test $1 $r_suites '$r_name'${platform:+ -p $platform}"
+  else
+    echo "rerun: tack test $1 $r_suites${platform:+ -p $platform}"
+  fi
+}
+
+# A module's block, the matching log lines and, after a failure, what to run next; then the outcome
+# again as the last line. A pass is that one line.
+finish() { # module, block, log
+  first=$(printf '%s\n' "$2" | head -1)
+  if [ "$(printf '%s\n' "$2" | wc -l)" -gt 1 ] || [ -n "$pattern_grep" ]; then
+    printf '%s\n' "$2"
+    matches "$3"
+  fi
+  if printf '%s\n' "$2" | grep -q '^FAILED '; then
+    rerun "$1" "$2"
+    grep -qE 'Could not find a valid Docker environment|find a Docker environment failed' "$3" &&
+      echo "hint: Docker is not running; start it (docker info answers once it is up)"
+    echo "more: tack test $1${platform:+ -p $platform} -F -g 'Caused by|Exception'   (the full output of this failed run)"
+  fi
+  echo "$first"
+}
+
+mkdir -p build/tb
+overall=0 failed_modules= count=0
+for module in $modules; do
+  # A multiplatform module runs on the JVM unless told otherwise.
+  directory=.
+  for entry in $entries; do
+    [ "$(basename "$entry")" = "$module" ] && [ -f "$entry/module.yaml" ] && directory=$entry
+  done
+  on=$platform
+  [ -z "$on" ] && grep -q 'platforms:' "$directory/module.yaml" 2>/dev/null && on=jvm
+  prefix="build/tb/$module${platform:+.$platform}"
+  log="$prefix.log"
+  count=$((count + 1))
+
+  if [ -n "$last" ]; then
+    [ "$last" = failed ] && log="$prefix.failed.log"
+    [ -f "$log" ] || { echo "no log of an earlier $([ "$last" = failed ] && echo 'failed ')run: $log" >&2; exit 2; }
+    block=$(report "$module" "$log") || { overall=1; failed_modules="$failed_modules $module"; }
+    finish "$module" "$block" "$log"
+    continue
+  fi
+
+  run=1 failed_runs=0
+  [ "$runs" -gt 1 ] && rm -f "$prefix".[0-9]*.log
+  while [ "$run" -le "$runs" ]; do
+    # A simulator passes only SIMCTL_CHILD_ variables on to the test process.
+    TESTBALLOON_INCLUDE_PATTERNS="$pattern" SIMCTL_CHILD_TESTBALLOON_INCLUDE_PATTERNS="$pattern" \
+      ./kotlin test -m "$module" ${on:+-p "$on"} >"$log" 2>&1
+    status=$?
+    if [ "$runs" -eq 1 ]; then
+      block=$(report "$module" "$log") || { [ "$status" -eq 0 ] && status=1; }
+      # A failed run's log is kept apart, so a later run does not hide it (-F reads it).
+      [ "$status" -ne 0 ] && cp "$log" "$prefix.failed.log"
+      finish "$module" "$block" "$log"
+    else
+      cp "$log" "$prefix.$run.log"
+      block=$(report "$module" "$log") || { [ "$status" -eq 0 ] && status=1; }
+      [ "$status" -ne 0 ] && cp "$log" "$prefix.failed.log"
+      echo "run $run: $(echo "$block" | head -1)"
+      echo "$block" | grep '^FAILED ' | sed 's/^/  /'
+    fi
+    if [ "$status" -ne 0 ]; then
+      failed_runs=$((failed_runs + 1))
+      [ "$status" -gt "$overall" ] && overall=$status
+    fi
+    run=$((run + 1))
+  done
+  [ "$failed_runs" -gt 0 ] && failed_modules="$failed_modules $module"
+  if [ "$runs" -gt 1 ]; then
+    echo "=== RUNS $module: $failed_runs of $runs failed"
+    cat "$prefix".[0-9]*.log 2>/dev/null | grep '^FAILED ' | sort | uniq -c | sort -rn | head -20
+    [ "$failed_runs" -gt 0 ] && echo "more: grep -n 'Caused by' $prefix.<run>.log   (each run's full output)"
+    echo "=== RUNS $module: $failed_runs of $runs failed"
+  fi
+done
+if [ "$count" -gt 1 ]; then
+  if [ -n "$failed_modules" ]; then echo "=== ALL: FAILED in$failed_modules"; else echo "=== ALL: ok"; fi
+fi
+exit "$overall"

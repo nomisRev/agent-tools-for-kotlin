@@ -1,0 +1,10 @@
+/build/
+.idea/
+.DS_Store
+local.properties
+.claude/settings.local.json
+*.raw.txt
+<!--web-->
+/server/resources/static/
+/browser-checks/node_modules/
+<!--/web-->

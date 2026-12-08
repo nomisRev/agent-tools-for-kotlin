@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Formatter wrapper checks; no network, JVM, IDE or database needed."""
+
+import contextlib
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+root = Path(__file__).resolve().parent.parent
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("formatter_wrapper", str(root / "libexec/fmt"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+fmt = importlib.util.module_from_spec(spec)
+loader.exec_module(fmt)
+
+
+class FormatterTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name).resolve()
+        self.original = Path.cwd()
+        self.patch = patch.multiple(fmt, ROOT=self.root, HOME=self.root / "home", CACHE=self.root / "cache")
+        self.patch.start()
+        os.chdir(self.root)
+        self.git("init", "-q")
+        self.write(".gitignore", "build/\nignored/\n")
+        self.write("src/A.kt", "fun a() = Unit\n")
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+
+    def tearDown(self):
+        os.chdir(self.original)
+        self.patch.stop()
+        self.temporary.cleanup()
+
+    def git(self, *args):
+        subprocess.run(["git", *args], check=True, capture_output=True)
+
+    def write(self, name, text):
+        file = self.root / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+        return file
+
+    def names(self, *args):
+        return [str(p.relative_to(self.root)) for p in fmt.source_files(*args)]
+
+    def run_main(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return fmt.main(list(args))
+
+    def test_scope_includes_untracked_scripts_but_not_ignored_output_or_symlinks(self):
+        self.write("src/new file.kts", "println(1)")
+        self.write("build/Generated.kt", "")
+        self.write("ignored/Generated.kt", "")
+        self.write("notes.txt", "")
+        (self.root / "src/Linked.kt").symlink_to("A.kt")
+        self.assertEqual(self.names([], False), ["src/A.kt", "src/new file.kts"])
+
+    def test_changed_includes_staged_unstaged_and_untracked(self):
+        self.write("src/A.kt", "fun a() = 1")
+        self.write("src/Staged.kt", "fun staged() = 1")
+        self.git("add", "src/Staged.kt")
+        self.write("src/Untracked.kt", "fun untracked() = 1")
+        self.assertEqual(self.names([], True), ["src/A.kt", "src/Staged.kt", "src/Untracked.kt"])
+
+    def test_deleted_file_is_skipped(self):
+        (self.root / "src/A.kt").unlink()
+        self.assertEqual(self.names([], True), [])
+
+    def test_explicit_selection_deduplicates(self):
+        self.assertEqual(self.names(["src", "src/A.kt"], False), ["src/A.kt"])
+
+    def test_explicit_non_source_missing_or_symlink_is_an_error(self):
+        self.write("README.md", "")
+        (self.root / "alias").symlink_to("src", target_is_directory=True)
+        for name in ("README.md", "absent.kt", "alias/A.kt", "../outside.kt"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                fmt.source_files([name], False)
+
+    def test_no_changes_does_not_fetch_formatter(self):
+        with patch.object(fmt, "formatter") as obtain:
+            self.assertEqual(self.run_main("check", "--changed"), 0)
+            obtain.assert_not_called()
+
+    def test_check_returns_drift_without_mutating(self):
+        with patch.object(fmt, "formatter", return_value=Path("formatter.jar")), patch.object(
+            fmt, "run_formatter", return_value=subprocess.CompletedProcess([], 1, "src/A.kt\n", "")
+        ) as run:
+            self.assertEqual(self.run_main("check"), 1)
+            run.assert_called_once()
+            self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_parse_failure_prevents_format(self):
+        with patch.object(fmt, "formatter", return_value=Path("formatter.jar")), patch.object(
+            fmt, "run_formatter", return_value=subprocess.CompletedProcess([], 1, "", "Error formatting src/A.kt")
+        ) as run:
+            self.assertEqual(self.run_main("format"), 2)
+            run.assert_called_once()
+            self.assertTrue(run.call_args.kwargs["check"])
+
+    def test_format_preflights_then_runs(self):
+        with patch.object(fmt, "formatter", return_value=Path("formatter.jar")), patch.object(
+            fmt, "run_formatter", side_effect=[
+                subprocess.CompletedProcess([], 1, "src/A.kt\n", ""),
+                subprocess.CompletedProcess([], 0, "", "Done formatting src/A.kt"),
+            ]
+        ) as run:
+            self.assertEqual(self.run_main("format"), 0)
+            self.assertEqual([call.kwargs["check"] for call in run.call_args_list], [True, False])
+
+    def test_bad_formatter_process_exit_is_an_error(self):
+        with patch.object(fmt, "formatter", return_value=Path("formatter.jar")), patch.object(
+            fmt, "run_formatter", return_value=subprocess.CompletedProcess([], 137, "", "")
+        ):
+            self.assertEqual(self.run_main("check"), 2)
+
+    def test_cached_jar_is_verified_on_every_run(self):
+        self.write("home/ktfmt.version", "0.65\n")
+        self.write("home/ktfmt.sha256", hashlib.sha256(b"fixture").hexdigest())
+        jar = self.write("cache/ktfmt/ktfmt-0.65-with-dependencies.jar", "fixture")
+        self.assertEqual(fmt.formatter(), jar)
+        jar.write_text("corrupt")
+        with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+            fmt.formatter()
+
+    def test_bad_download_is_never_installed(self):
+        self.write("home/ktfmt.version", "0.65\n")
+        self.write("home/ktfmt.sha256", "0" * 64)
+        with patch.object(fmt.urllib.request, "urlopen", return_value=io.BytesIO(b"bad")), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                fmt.formatter()
+        self.assertEqual(list((self.root / "cache/ktfmt").iterdir()), [])
+
+
+unittest.main()

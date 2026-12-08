@@ -1,0 +1,62 @@
+#!/bin/sh
+# Offline integration test. GRADLE selects an installed Gradle distribution.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+"$root/gradle-plugin/generate-init-scripts" --check
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export PATH="$root/bin:$PATH" TACK_ROOT="$work"
+mkdir -p nested/core gradle repo/sample/library/1 classes
+printf "rootProject.name = 'fixture'\ninclude ':nested:core'\n" > settings.gradle
+printf "[libraries]\nsample-lib = { module = 'sample:library', version = '1' }\n" > gradle/libs.versions.toml
+cat > nested/core/build.gradle <<'EOF'
+plugins { id 'java' }
+configurations { unusedClasspath { canBeResolved = true } }
+repositories { maven { url = rootProject.file('repo') } }
+dependencies { implementation libs.sample.lib }
+EOF
+cat > Library.java <<'EOF'
+package sample;
+public class Library { public int value() { return 7; } }
+EOF
+javac -d classes Library.java
+jar cf repo/sample/library/1/library-1.jar -C classes .
+echo '<project><modelVersion>4.0.0</modelVersion><groupId>sample</groupId><artifactId>library</artifactId><version>1</version></project>' > repo/sample/library/1/library-1.pom
+mkdir -p repo/sample/empty/1 empty
+jar cf repo/sample/empty/1/empty-1.jar -C empty .
+sed 's/<artifactId>library/<artifactId>empty/' repo/sample/library/1/library-1.pom > repo/sample/empty/1/empty-1.pom
+cat > gradlew <<'EOF'
+#!/bin/sh
+exec "${GRADLE:-gradle}" --offline "$@"
+EOF
+chmod +x gradlew
+check() {
+  expected=$1; shift
+  "$@" > output || { cat output; exit 1; }
+  grep -F -- "$expected" output >/dev/null || { cat output; exit 1; }
+}
+check 'tack dep klib --help' tack dep --help
+grep -F -- '--transitive' output >/dev/null
+check sample.Library tack dep jar sample-lib -m nested/core --kind type --query Library
+grep -F 'Origin: project configuration :nested:core:compileClasspath' output >/dev/null
+check 'detached resolution of sample:library:1 (no matching JAR in project configuration :nested:core:unusedClasspath)' tack dep jar sample-lib -m nested/core --configuration unusedClasspath --kind type --query Library
+check 'sample.Library [library-1.jar] from project configuration :nested:core:compileClasspath' tack dep jar sample:empty:1 -m nested/core --kind bytecode --query sample.Library
+check bipush tack dep jar sample:library -m nested/core --kind bytecode --query sample.Library
+grep -F 'sample.Library [library-1.jar] from project configuration :nested:core:compileClasspath' output >/dev/null
+check value tack dep jar compileClasspath -m nested/core --kind method --query value
+check sample.Library tack dep jar "$work/repo/sample/library/1/library-1.jar" --kind type --query Library
+grep -F "Origin: explicit file $work/repo/sample/library/1/library-1.jar" output >/dev/null
+if tack dep jar sample-lib -m nested/core --kind type --query Missing > output 2>&1; then exit 1; fi
+grep -F 'No matches found' output >/dev/null
+mkdir -p nested/core/build/test-results/jvmTest
+cat > nested/core/build/test-results/jvmTest/TEST-check.xml <<'EOF'
+<testsuite><testcase classname="sample.Check" name="example"><failure message="boom">frame one
+frame two</failure></testcase></testsuite>
+EOF
+check 'frame two' tack test --inspect --name CHECK --module core --lines 0
+check 'frame one' tack test --inspect --module nested/core --name example --lines 1
+if grep -F 'frame two' output; then exit 1; fi
+if tack test --inspect --name missing > output 2>&1; then exit 1; fi
+grep -F 'No failing test matching' output >/dev/null
+echo '=== GRADLE INSPECTION: 11 cases passed'

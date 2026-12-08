@@ -1,0 +1,23 @@
+#!/bin/sh
+# Compile the actual presenter example rather than maintaining a second copy.
+root=$(cd "$(dirname "$0")/.." && pwd)
+{
+  cat <<'IMPORTS'
+package conduit.presenter
+import androidx.compose.runtime.*
+import arrow.core.raise.recover
+import conduit.api.InvalidRequest
+import conduit.app.mvi.CallProblem
+import io.ktor.client.HttpClient
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
+IMPORTS
+  # The Kotlin block of the skill that starts with "/** One event".
+  awk '
+    inside && /^```/ { exit }
+    inside { print; next }
+    previous == "```kotlin" && index($0, "/** One event") == 1 { inside = 1; found = 1; print }
+    { previous = $0 }
+    END { if (!found) exit 3 }
+  ' "$root/skills/compose-mvi-presenters/SKILL.md" || { echo "prepare: no Kotlin block starting with \"/** One event\" in compose-mvi-presenters/SKILL.md" >&2; exit 1; }
+} > "$root/verification/probe/src/SignUpExample.kt.new" && mv "$root/verification/probe/src/SignUpExample.kt.new" "$root/verification/probe/src/SignUpExample.kt"

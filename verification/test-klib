@@ -1,0 +1,114 @@
+#!/bin/sh
+# Offline native binary and Gradle variant checks. Set KLIB and GRADLE to installed executables.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export PATH="$root/bin:$PATH" TACK_ROOT="$work"
+KLIB=${KLIB:-${KONAN_HOME:+$KONAN_HOME/bin/}klib}
+KLIB=$(command -v "$KLIB") || { echo "set KLIB to the installed Kotlin/Native bin/klib" >&2; exit 2; }
+export KLIB
+cat > Library.kt <<'EOF'
+package sample
+fun doubleValue(value: Int): Int = value + value
+fun doubleValue(value: Long): Long = value + value
+EOF
+for target in ios_arm64 ios_simulator_arm64; do
+  "$(dirname "$KLIB")/kotlinc-native" -target "$target" -produce library -o "$target" Library.kt
+done
+mkdir consumer
+printf "rootProject.name = 'fixture'\ninclude ':consumer'\n" > settings.gradle
+cat > consumer/build.gradle <<'EOF'
+repositories { maven { url = rootProject.file('.m2.cache'); metadataSources { gradleMetadata() } } }
+configurations {
+    iosSimulatorArm64CompileKlibraries {
+        canBeResolved = true
+        canBeConsumed = false
+        attributes {
+            attribute(Attribute.of('org.jetbrains.kotlin.native.target', String), 'ios_simulator_arm64')
+        }
+    }
+}
+dependencies {
+    iosSimulatorArm64CompileKlibraries "fixture:library:${findProperty('versionUnderTest')}"
+    iosSimulatorArm64CompileKlibraries "fixture:missing-sibling:1"
+}
+EOF
+cat > gradlew <<'EOF'
+#!/bin/sh
+exec "${GRADLE:-gradle}" --offline "-PversionUnderTest=$VERSION" "$@"
+EOF
+chmod +x gradlew
+python3 - <<'PY'
+import json
+from pathlib import Path
+import shutil
+for version in ('1', '2'):
+    directory = Path('.m2.cache/fixture/library') / version
+    directory.mkdir(parents=True)
+    variants = []
+    for target in ['ios_arm64'] if version == '1' else ['ios_arm64', 'ios_simulator_arm64']:
+        name = f'library-{version}-{target}.klib'
+        shutil.copyfile(target + '.klib', directory / name)
+        variants.append({'name': target, 'attributes': {'org.jetbrains.kotlin.native.target': target,
+                         'org.gradle.usage': 'kotlin-api'}, 'files': [{'name': name, 'url': name}]})
+    metadata = {'formatVersion': '1.1', 'component': {'group': 'fixture', 'module': 'library', 'version': version},
+                'variants': variants}
+    (directory / f'library-{version}.module').write_text(json.dumps(metadata))
+PY
+expect() {
+  wanted=$1; shift
+  "$@" > result 2>&1 || { cat result; exit 1; }
+  grep -F "$wanted" result >/dev/null || { cat result; exit 1; }
+}
+reject() {
+  wanted=$1; shift
+  if "$@" > result 2>&1; then cat result; exit 1; fi
+  grep -F "$wanted" result >/dev/null || { cat result; exit 1; }
+}
+expect 'doubleValue(kotlin/Long)' tack dep klib ios_simulator_arm64.klib --query doubleValue
+grep -F 'doubleValue(kotlin/Int)' result >/dev/null
+expect '1 more' tack dep klib ios_simulator_arm64.klib --query doubleValue -n 1
+expect '2 matches' tack dep klib ios_simulator_arm64.klib --query doubleValue --all
+reject 'no ABI declaration' tack dep klib ios_simulator_arm64.klib --query unknownMember
+reject 'native_targets=ios_arm64' tack dep klib ios_arm64.klib -p iosSimulatorArm64
+mkdir unpacked
+unzip -q ios_simulator_arm64.klib -d unpacked
+expect 'native_targets=ios_simulator_arm64' tack dep klib unpacked -p iosSimulatorArm64
+export VERSION=1
+reject 'ios_simulator_arm64' tack dep klib fixture:library -m consumer -p iosSimulatorArm64
+grep -F 'ios_arm64' result >/dev/null
+export VERSION=2
+expect 'doubleValue(kotlin/Int)' tack dep klib fixture:library -m consumer -p iosSimulatorArm64 --query doubleValue
+grep -F 'configuration=iosSimulatorArm64CompileKlibraries' result >/dev/null
+grep -F 'fixture:library:2' result >/dev/null
+# The plugin's task answers the same question in a project that applies it; tack keeps working beside it.
+printf "pluginManagement { includeBuild '%s/gradle-plugin' }\nrootProject.name = 'fixture'\ninclude ':consumer'\n" "$root" > settings.gradle
+printf "plugins { id 'io.github.nomisrev.dev-tools' }\n" | cat - consumer/build.gradle > build.gradle.new && mv build.gradle.new consumer/build.gradle
+expect 'doubleValue(kotlin/Int)' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64 --query doubleValue
+grep -F '=== KLIB: fixture:library:2' result >/dev/null
+expect 'native_targets=ios_simulator_arm64' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64
+expect '1 more' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64 --query doubleValue --limit 1
+reject 'No ABI declaration line matched' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64 --query unknownMember
+reject 'not ios_arm64' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosArm64 --configuration iosSimulatorArm64CompileKlibraries
+expect 'doubleValue(kotlin/Int)' tack dep klib fixture:library -m consumer -p iosSimulatorArm64 --query doubleValue
+cat >project.yaml <<'EOF'
+modules:
+  - consumer
+EOF
+cat >kotlin <<'EOF'
+#!/bin/sh
+[ "$*" = "show dependencies -m consumer -p iosSimulatorArm64 --scope compile --exclude-tests" ] || {
+    echo "unexpected Toolchain arguments: $*" >&2; exit 1
+}
+printf 'Module consumer\n│ - platforms = [iosSimulatorArm64]\n╰─── fixture:library:%s\n' "$VERSION"
+EOF
+chmod +x kotlin
+export KOTLIN_TOOLCHAIN_CACHE="$work"
+export VERSION=1
+reject '0 kotlin-api variants for ios_simulator_arm64' tack dep klib fixture:library -m consumer -p iosSimulatorArm64
+export VERSION=2
+expect 'doubleValue(kotlin/Long)' tack dep klib fixture:library -m consumer -p iosSimulatorArm64 --query doubleValue
+grep -F 'scope=main/compile' result >/dev/null
+echo '=== KLIB: direct paths, native targets, Gradle variants and Toolchain graph fixture passed'

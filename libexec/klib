@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Inspect declarations in a Kotlin/Native library using Kotlin's klib tool."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(os.environ["TACK_ROOT"])
+TACK_HOME = Path(os.environ["TACK_HOME"])
+
+
+def run(command):
+    result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    if result.returncode:
+        raise ValueError(f"{command[0]} exited {result.returncode}\n{result.stdout.rstrip()}")
+    return result.stdout
+
+
+def gradle_artifacts(args, native):
+    configuration = args.configuration or args.platform + "CompileKlibraries"
+    module = args.module.strip(":").replace("/", ":")
+    task = (":" + module if module != "." and module else "") + ":tackKlibSearch"
+    output = run(["./gradlew" if (ROOT / "gradlew").is_file() else "gradle",
+                  "--console=plain", "--no-configuration-cache", "-q", "--init-script",
+                  TACK_HOME / "libexec/gradle-inspection/klib-search.init.gradle.kts", task, "--resolve-only",
+                  "--dependency", args.library, "--target", args.platform, "--configuration", configuration])
+    artifacts = [json.loads(line[len("KLIB "):]) for line in output.splitlines() if line.startswith("KLIB ")]
+    return f"Gradle module={args.module} configuration={configuration} platform={args.platform}", artifacts
+
+
+def toolchain_artifacts(args, native):
+    graph = run([TACK_HOME / "libexec/dep", "list", "-m", args.module, "-p", args.platform,
+                 "--scope", "compile", "--exclude-tests", "--all"])
+    coordinates = set(graph.splitlines())
+    versions = sorted(c for c in coordinates if c.rpartition(":")[0] == args.library)
+    if len(versions) != 1:
+        raise ValueError(f"{args.library} resolved to {len(versions)} versions in {args.module} ({args.platform})")
+    cache = Path(os.environ["KOTLIN_TOOLCHAIN_CACHE"])
+    coordinate = versions[0]
+    visited = set()
+    while coordinate in coordinates and coordinate not in visited:
+        visited.add(coordinate)
+        group, name, version = coordinate.split(":")
+        directory = cache / ".m2.cache" / group.replace(".", "/") / name / version
+        metadata = directory / f"{name}-{version}.module"
+        variants = [v for v in json.loads(metadata.read_text())["variants"]
+                    if v.get("attributes", {}).get("org.jetbrains.kotlin.native.target") == native
+                    and v["attributes"].get("org.gradle.usage") == "kotlin-api"]
+        if len(variants) != 1:
+            raise ValueError(f"{metadata} has {len(variants)} kotlin-api variants for {native}; "
+                             "pass the resolved KLib path to inspect it directly")
+        variant = variants[0]
+        if "available-at" in variant:
+            remote = variant["available-at"]
+            coordinate = ":".join(remote[k] for k in ("group", "module", "version"))
+            continue
+        artifacts = [{"path": str(directory / entry["url"]), "coordinate": coordinate, "variant": variant["name"]}
+                     for entry in variant.get("files", []) if entry["url"].endswith(".klib")]
+        return f"Kotlin Toolchain module={args.module} platform={args.platform} scope=main/compile", artifacts
+    raise ValueError(f"{coordinate} is missing from the target graph or redirects to itself")
+
+
+def inspect(args):
+    tool = os.environ.get("KLIB") or shutil.which("klib")
+    if not tool and os.environ.get("KONAN_HOME"):
+        tool = str(Path(os.environ["KONAN_HOME"]) / "bin/klib")
+    executable = shutil.which(tool) if tool else None
+    if not executable:
+        raise ValueError("set KLIB to the Kotlin/Native bin/klib executable or put klib on PATH")
+    tool = Path(executable).absolute()
+    native = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", args.platform or "").lower().replace("android_native_", "android_")
+    path = Path(args.library).expanduser()
+    if path.exists() or ":" not in args.library:
+        if args.module or args.configuration:
+            raise ValueError("a direct path accepts -p and --query; module and configuration apply to coordinates")
+        source = "direct path"
+        artifacts = [{"path": str(path.resolve())}]
+    else:
+        if not (re.fullmatch(r"[\w.-]+:[\w.-]+", args.library) and args.module and args.platform):
+            raise ValueError("coordinate lookup requires group:artifact -m MODULE -p PLATFORM")
+        if (ROOT / "project.yaml").is_file():
+            if args.configuration:
+                raise ValueError("--configuration applies to Gradle projects")
+            source, artifacts = toolchain_artifacts(args, native)
+        else:
+            source, artifacts = gradle_artifacts(args, native)
+    if not artifacts:
+        raise ValueError(f"{source} selected no KLib for {args.library}; check the target dependency graph")
+    matches = 0
+    for artifact in artifacts:
+        path = Path(artifact["path"])
+        if not path.exists():
+            raise ValueError(f"missing KLib {path}; build the selected target first")
+        info = run([tool, "info", path])
+        targets = re.search(r"^\s*native_targets=(.*)$", info, re.M)
+        names = re.split(r"[,\s]+", targets.group(1).strip()) if targets else []
+        if native and native not in names:
+            raise ValueError(f"{path} declares native_targets={','.join(names) or 'unknown'}; requested {native}")
+        context = " ".join(f"{key}={value}" for key, value in artifact.items() if key != "path")
+        print(f"=== KLIB: {source} {context} {path}", flush=True)
+        if args.query is None:
+            print(info.rstrip())
+        else:
+            # ABI dumps can be much larger than the query result.
+            with tempfile.TemporaryFile(mode="w+") as dump:
+                result = subprocess.run([tool, "dump-abi", path], stdout=dump)
+                if result.returncode:
+                    raise ValueError(f"klib dump-abi failed for {path} (exit {result.returncode})")
+                dump.seek(0)
+                for line in dump:
+                    if not line.lstrip().startswith("//") and args.query in line:
+                        matches += 1
+                        if args.limit == 0 or matches <= args.limit:
+                            print(line.rstrip())
+    if args.query is not None and not matches:
+        print(f"=== KLIB: no ABI declaration line matched {args.query!r}; omit --query for library info")
+        return 1
+    if args.limit and matches > args.limit:
+        print(f"... {matches - args.limit} more; narrow --query or pass --all")
+    print("=== KLIB: ok" + (f" ({matches} matches)" if args.query is not None else ""))
+    return 0
+
+
+parser = argparse.ArgumentParser(prog="tack dep klib", description=__doc__)
+parser.add_argument("library", help="packed or unpacked KLib path, or a resolved group:artifact")
+parser.add_argument("-m", "--module", help="project module for coordinate lookup")
+parser.add_argument("-p", "--platform", help="native target, e.g. iosSimulatorArm64")
+parser.add_argument("--configuration", help="Gradle resolvable configuration (default: <platform>CompileKlibraries)")
+parser.add_argument("--query", help="print ABI declaration lines containing this literal")
+limits = parser.add_mutually_exclusive_group()
+limits.add_argument("-n", "--limit", type=int, default=20, help="maximum query results (default: 20)")
+limits.add_argument("--all", action="store_const", const=0, dest="limit", help="show every query match")
+try:
+    args = parser.parse_args()
+    if args.limit < 0:
+        parser.error("--limit must be nonnegative")
+    sys.exit(inspect(args))
+except (OSError, ValueError, KeyError) as exc:
+    sys.exit(f"=== KLIB: FAILED: {exc}")
