@@ -17,6 +17,7 @@ verification/test-tools
 verification/test-ide
 verification/test-gradle
 verification/test-gradle-inspection  # GRADLE=/path/to/gradle when absent from PATH
+verification/test-gradle-plugin      # the same GRADLE; offline it must be the version of gradle-plugin's wrapper
 verification/test-workflow
 verification/test-workflow-metrics
 verification/test-install

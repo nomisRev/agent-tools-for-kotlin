@@ -102,6 +102,7 @@ abstract class JarSearchTask : DefaultTask() {
     rawSignatures.convention(false)
     transitive.convention("auto")
     outputs.upToDateWhen { false }
+    notCompatibleWithConfigurationCache("Resolves the selected configuration when it runs.")
   }
 
   @TaskAction
@@ -118,13 +119,15 @@ abstract class JarSearchTask : DefaultTask() {
     val fallbackJars = selected.fallback.distinctBy { it.canonicalFile }.filterNot { fallback ->
       primaryJars.any { it.canonicalFile == fallback.canonicalFile }
     }
+    val configurationOrigin = configurationOrigin(configuration.get())
+    logger.quiet("Origin: ${selected.origin}")
 
     if (primaryJars.isEmpty()) {
       throw GradleException("No jar files found for '${dependency.get()}' in '${configuration.get()}'.")
     }
 
     if (searchKind == SearchKind.BYTECODE) {
-      inspectBytecode(primaryJars, fallbackJars, queryValue!!) { logger.quiet(it) }
+      inspectBytecode(primaryJars, fallbackJars, selected.origin, configurationOrigin, queryValue!!) { logger.quiet(it) }
       return
     }
 
@@ -150,35 +153,41 @@ abstract class JarSearchTask : DefaultTask() {
     }
 
     logger.quiet(
-      "No member matches in primary jar(s); searching ${fallbackJars.size} transitive/configuration jar(s).",
+      "Fallback: ${fallbackJars.size} JAR(s) from $configurationOrigin after a member miss.",
     )
     val fallbackOutput = searchJars(fallbackJars, options)
     printOutput(fallbackOutput)
   }
+
+  private fun configurationOrigin(name: String): String =
+    "project configuration ${path.substringBeforeLast(':')}:$name"
 
   private fun resolveJars(
     dependencyNotation: String,
     configurationName: String,
     transitiveMode: TransitiveMode,
   ): SelectedJars {
-    val configuration =
-      configurationContainer.findByName(configurationName)
-        ?: throw GradleException("Configuration '$configurationName' was not found.")
-    val configurationArtifacts = configuration.resolvedConfiguration.lenientConfiguration.artifacts.toList()
-    val configurationJars = configurationArtifacts.map { it.file }.filter { it.isJarFile }
-
-    if (dependencyNotation == "*" || dependencyNotation == configurationName) {
-      return SelectedJars(configurationJars, emptyList(), fallbackOnMemberMiss = false)
-    }
-
     val directFile = dependencyNotation.asProjectFile()
     if (directFile.isJarFile) {
-      return SelectedJars(listOf(directFile), emptyList(), fallbackOnMemberMiss = false)
+      return SelectedJars(listOf(directFile), emptyList(), "explicit file ${directFile.absolutePath}", fallbackOnMemberMiss = false)
     }
 
     configurationContainer.findByName(dependencyNotation)?.let { namedConfiguration ->
       val jars = namedConfiguration.resolve().filter { it.isJarFile }
-      return SelectedJars(jars, emptyList(), fallbackOnMemberMiss = false)
+      return SelectedJars(jars, emptyList(), configurationOrigin(dependencyNotation), fallbackOnMemberMiss = false)
+    }
+
+    val configuration =
+      configurationContainer.findByName(configurationName)
+        ?: throw GradleException(
+          "Configuration '$configurationName' was not found. Run ${path.substringBeforeLast(':')}:resolvableConfigurations.",
+        )
+    val configurationArtifacts = configuration.resolvedConfiguration.lenientConfiguration.artifacts.toList()
+    val configurationJars = configurationArtifacts.map { it.file }.filter { it.isJarFile }
+    val origin = configurationOrigin(configurationName)
+
+    if (dependencyNotation == "*") {
+      return SelectedJars(configurationJars, emptyList(), origin, fallbackOnMemberMiss = false)
     }
 
     val module = findCatalogModule(dependencyNotation) ?: parseCoordinate(dependencyNotation)
@@ -196,16 +205,24 @@ abstract class JarSearchTask : DefaultTask() {
       if (matchingJars.isNotEmpty()) {
         val primary = if (transitiveMode == TransitiveMode.TRUE) configurationJars else matchingJars
         val fallback = if (transitiveMode == TransitiveMode.AUTO) configurationJars else emptyList()
-        return SelectedJars(primary, fallback, fallbackOnMemberMiss = transitiveMode == TransitiveMode.AUTO)
+        return SelectedJars(primary, fallback, origin, fallbackOnMemberMiss = transitiveMode == TransitiveMode.AUTO)
       }
 
       if (module.version != null) {
+        logger.quiet(
+          "No matching JAR in $origin. To inspect selection, run " +
+            "${path.substringBeforeLast(':')}:dependencyInsight --configuration $configurationName " +
+            "--dependency ${module.group}:${module.name} --all-variants",
+        )
         val detachedDependency = dependencyHandler.create(module.notation)
         val detached = configurationContainer.detachedConfiguration(detachedDependency)
         detached.isTransitive = transitiveMode == TransitiveMode.TRUE
         val detachedJars = detached.resolve().filter { it.isJarFile }
         val fallback = if (transitiveMode == TransitiveMode.AUTO) configurationJars else emptyList()
-        return SelectedJars(detachedJars, fallback, fallbackOnMemberMiss = transitiveMode == TransitiveMode.AUTO)
+        return SelectedJars(
+          detachedJars, fallback, "detached resolution of ${module.notation} (no matching JAR in $origin)",
+          fallbackOnMemberMiss = transitiveMode == TransitiveMode.AUTO,
+        )
       }
     }
 
@@ -263,8 +280,7 @@ abstract class JarSearchTask : DefaultTask() {
 
   private fun printOutput(output: SearchOutput) {
     if (!output.hasResults) {
-      logger.quiet("No matches found.")
-      return
+      throw GradleException("No matches found. Try a broader --query or another --configuration.")
     }
     output.sections.filter { it.lines.isNotEmpty() }.forEach { section ->
       logger.quiet("\n${section.title} (${section.total} match${if (section.total == 1) "" else "es"})")
@@ -276,21 +292,22 @@ abstract class JarSearchTask : DefaultTask() {
   }
 }
 
-private data class ModuleCoordinate(val group: String, val name: String, val version: String?) {
+data class ModuleCoordinate(val group: String, val name: String, val version: String?) {
   val notation: String
     get() = if (version == null) "$group:$name" else "$group:$name:$version"
 }
 
-private data class SelectedJars(
+data class SelectedJars(
   val primary: List<File>,
   val fallback: List<File>,
+  val origin: String,
   val fallbackOnMemberMiss: Boolean,
 ) {
   fun shouldFallback(kind: SearchKind, query: String?): Boolean =
     fallbackOnMemberMiss && query != null && kind.searchesMembers
 }
 
-private enum class TransitiveMode {
+enum class TransitiveMode {
   AUTO,
   TRUE,
   FALSE,
@@ -307,7 +324,7 @@ private enum class TransitiveMode {
   }
 }
 
-private enum class SearchKind(val searchesMembers: Boolean) {
+enum class SearchKind(val searchesMembers: Boolean) {
   ALL(searchesMembers = true),
   PACKAGE(searchesMembers = false),
   TYPE(searchesMembers = false),
@@ -345,7 +362,7 @@ private enum class SearchKind(val searchesMembers: Boolean) {
   }
 }
 
-private data class SearchOptions(
+data class SearchOptions(
   val kind: SearchKind,
   val query: String?,
   val limit: Int,
@@ -354,15 +371,17 @@ private data class SearchOptions(
   val rawSignatures: Boolean,
 )
 
-private data class SearchOutput(val sections: List<ResultSection>) {
+data class SearchOutput(val sections: List<ResultSection>) {
   val hasResults: Boolean = sections.any { it.total > 0 }
 }
 
-private data class ResultSection(val title: String, val total: Int, val lines: List<String>)
+data class ResultSection(val title: String, val total: Int, val lines: List<String>)
 
-private fun inspectBytecode(
+fun inspectBytecode(
   primaryJars: List<File>,
   fallbackJars: List<File>,
+  primaryOrigin: String,
+  fallbackOrigin: String,
   query: String,
   log: (String) -> Unit,
 ) {
@@ -383,7 +402,10 @@ private fun inspectBytecode(
   // Preserve `$` for nested classes: javap expects binary rather than display names.
   val binaryTypeNames =
     requestedTypes.map { type ->
-      exactTypeMatches(indexes, type).first().entry.internalName.replace('/', '.')
+      val match = exactTypeMatches(indexes, type).first()
+      val origin = if (match.jar in primaryJars) primaryOrigin else fallbackOrigin
+      log("$type [${match.jar.name}] from $origin")
+      match.entry.internalName.replace('/', '.')
     }
   val output = StringWriter()
   val errors = StringWriter()
@@ -406,7 +428,7 @@ private fun inspectBytecode(
   if (exitCode != 0) throw GradleException("javap failed with exit code $exitCode.")
 }
 
-private fun searchJars(jars: List<File>, options: SearchOptions): SearchOutput {
+fun searchJars(jars: List<File>, options: SearchOptions): SearchOutput {
   val jarIndexes = jars.map { JarIndex.read(it) }
   val sections = mutableListOf<ResultSection>()
 
@@ -430,7 +452,7 @@ private fun searchJars(jars: List<File>, options: SearchOptions): SearchOutput {
   return SearchOutput(sections)
 }
 
-private fun packageSection(jarIndexes: List<JarIndex>, options: SearchOptions): ResultSection {
+fun packageSection(jarIndexes: List<JarIndex>, options: SearchOptions): ResultSection {
   val matches =
     jarIndexes
       .flatMap { index -> index.packages.map { packageName -> "$packageName [${index.jar.name}]" } }
@@ -440,7 +462,7 @@ private fun packageSection(jarIndexes: List<JarIndex>, options: SearchOptions): 
   return ResultSection("Packages", matches.size, matches.take(options.limit))
 }
 
-private fun typeSection(jarIndexes: List<JarIndex>, options: SearchOptions): ResultSection {
+fun typeSection(jarIndexes: List<JarIndex>, options: SearchOptions): ResultSection {
   val exactTypes = exactTypeMatches(jarIndexes, options.query)
   val matches =
     if (exactTypes.isNotEmpty()) exactTypes
@@ -454,7 +476,7 @@ private fun typeSection(jarIndexes: List<JarIndex>, options: SearchOptions): Res
   return ResultSection("Types", lines.size, lines.take(options.limit))
 }
 
-private fun exactTypeMatches(jarIndexes: List<JarIndex>, query: String?): List<ClassSearchResult> {
+fun exactTypeMatches(jarIndexes: List<JarIndex>, query: String?): List<ClassSearchResult> {
   if (query == null) return emptyList()
   val normalizedQuery = query.normalizeTypeQuery()
   return jarIndexes
@@ -463,7 +485,7 @@ private fun exactTypeMatches(jarIndexes: List<JarIndex>, query: String?): List<C
     .sortedBy { it.display }
 }
 
-private fun declaredMembersSection(
+fun declaredMembersSection(
   exactTypes: List<ClassSearchResult>,
   options: SearchOptions,
 ): ResultSection {
@@ -484,7 +506,7 @@ private fun declaredMembersSection(
   return ResultSection("Declared members", members.size, members.take(options.limit))
 }
 
-private fun memberSection(jarIndexes: List<JarIndex>, options: SearchOptions): ResultSection {
+fun memberSection(jarIndexes: List<JarIndex>, options: SearchOptions): ResultSection {
   val query = options.query ?: return ResultSection("Members", 0, emptyList())
   val matches =
     jarIndexes.flatMap { index ->
@@ -519,7 +541,7 @@ private fun memberSection(jarIndexes: List<JarIndex>, options: SearchOptions): R
   return ResultSection(title, matches.size, matches.take(options.limit))
 }
 
-private data class JarIndex(val jar: File, val classes: List<ClassEntry>, val packages: List<String>) {
+data class JarIndex(val jar: File, val classes: List<ClassEntry>, val packages: List<String>) {
   companion object {
     fun read(jar: File): JarIndex {
       JarFile(jar).use { jarFile ->
@@ -540,7 +562,7 @@ private data class JarIndex(val jar: File, val classes: List<ClassEntry>, val pa
   }
 }
 
-private data class ClassEntry(val internalName: String) {
+data class ClassEntry(val internalName: String) {
   val fqn: String = internalName.replace('/', '.').replace('$', '.')
   val simpleName: String = fqn.substringAfterLast('.')
   val packageName: String = internalName.substringBeforeLast('/', missingDelimiterValue = "").replace('/', '.')
@@ -556,7 +578,7 @@ private data class ClassEntry(val internalName: String) {
   }
 }
 
-private data class ClassSearchResult(val entry: ClassEntry, val jar: File) {
+data class ClassSearchResult(val entry: ClassEntry, val jar: File) {
   val display: String = "${entry.fqn} [${jar.name}]"
 
   fun matches(query: String): Boolean {
@@ -566,9 +588,9 @@ private data class ClassSearchResult(val entry: ClassEntry, val jar: File) {
   }
 }
 
-private data class ClassInfo(val methods: List<MethodInfo>)
+data class ClassInfo(val methods: List<MethodInfo>)
 
-private data class MethodInfo(
+data class MethodInfo(
   val accessFlags: Int,
   val name: String,
   val descriptor: String,
@@ -610,13 +632,13 @@ private data class MethodInfo(
   }
 }
 
-private fun looksCompilerGenerated(name: String): Boolean =
+fun looksCompilerGenerated(name: String): Boolean =
   name.endsWith("\$default") ||
     name.endsWith("\$annotations") ||
     name.startsWith("access\$") ||
     name.contains('$')
 
-private data class MethodDescriptor(val parameters: List<String>, val returnType: String) {
+data class MethodDescriptor(val parameters: List<String>, val returnType: String) {
   val returnSuffix: String = if (returnType == "Unit") "" else ": $returnType"
 
   companion object {
@@ -669,9 +691,9 @@ private data class MethodDescriptor(val parameters: List<String>, val returnType
   }
 }
 
-private data class ParsedType(val type: String, val nextIndex: Int)
+data class ParsedType(val type: String, val nextIndex: Int)
 
-private fun String.simplifyJavaLang(): String =
+fun String.simplifyJavaLang(): String =
   when (this) {
     "java.lang.Object" -> "Any"
     "java.lang.String" -> "String"
@@ -687,7 +709,7 @@ private fun String.simplifyJavaLang(): String =
     else -> this
   }
 
-private object ClassFileParser {
+object ClassFileParser {
   fun parse(input: DataInputStream): ClassInfo {
     val magic = input.readInt()
     if (magic != 0xCAFEBABE.toInt()) throw GradleException("Invalid class file")
@@ -743,7 +765,7 @@ private object ClassFileParser {
   }
 }
 
-private class ConstantPool(
+class ConstantPool(
   private val utf8Entries: Array<String?>,
 ) {
   fun utf8(index: Int): String = utf8Entries[index] ?: throw GradleException("Constant pool entry $index is not UTF-8")
@@ -784,7 +806,7 @@ private class ConstantPool(
   }
 }
 
-private fun DataInputStream.skipFully(bytes: Int) {
+fun DataInputStream.skipFully(bytes: Int) {
   var remaining = bytes
   while (remaining > 0) {
     val skipped = skipBytes(remaining)
@@ -793,19 +815,19 @@ private fun DataInputStream.skipFully(bytes: Int) {
   }
 }
 
-private fun Int.hasFlag(flag: Int): Boolean = (this and flag) != 0
+fun Int.hasFlag(flag: Int): Boolean = (this and flag) != 0
 
-private val File.isJarFile: Boolean
+val File.isJarFile: Boolean
   get() = isFile && extension.equals("jar", ignoreCase = true)
 
 /** Normalizes JVM-style nested-class queries (`Outer$Inner`) to the dotted form used by [ClassEntry.fqn]. */
-private fun String.normalizeTypeQuery(): String = replace('$', '.')
+fun String.normalizeTypeQuery(): String = replace('$', '.')
 
-private const val ACC_PUBLIC = 0x0001
-private const val ACC_PRIVATE = 0x0002
-private const val ACC_PROTECTED = 0x0004
-private const val ACC_STATIC = 0x0008
-private const val ACC_FINAL = 0x0010
-private const val ACC_BRIDGE = 0x0040
-private const val ACC_SYNTHETIC = 0x1000
-private const val ACC_ABSTRACT = 0x0400
+val ACC_PUBLIC = 0x0001
+val ACC_PRIVATE = 0x0002
+val ACC_PROTECTED = 0x0004
+val ACC_STATIC = 0x0008
+val ACC_FINAL = 0x0010
+val ACC_BRIDGE = 0x0040
+val ACC_SYNTHETIC = 0x1000
+val ACC_ABSTRACT = 0x0400

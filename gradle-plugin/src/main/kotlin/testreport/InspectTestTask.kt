@@ -33,7 +33,7 @@ abstract class InspectTestTask : DefaultTask() {
     moduleResultDirs =
       project.rootProject.allprojects.map { subproject ->
         ModuleResults(
-          module = subproject.name,
+          module = subproject.path,
           resultsDir = subproject.layout.buildDirectory.dir("test-results").get().asFile,
         )
       }
@@ -51,7 +51,7 @@ abstract class InspectTestTask : DefaultTask() {
 
   @get:Input
   @get:Optional
-  @get:Option(option = "module", description = "Only match failures from this Gradle module.")
+  @get:Option(option = "module", description = "Only match failures from this Gradle module: its path (:app:core, app/core) or its name.")
   abstract val module: Property<String>
 
   @get:Input
@@ -86,7 +86,9 @@ abstract class InspectTestTask : DefaultTask() {
           needle == null ||
             failure.name.lowercase().contains(needle) ||
             failure.fullName.lowercase().contains(needle)
-        nameMatch && (moduleFilter == null || failure.module == moduleFilter)
+        nameMatch && (moduleFilter == null || failure.module == moduleFilter ||
+          failure.module.substringAfterLast(':') == moduleFilter ||
+          failure.module.trimStart(':').replace(':', '/') == moduleFilter)
       }
 
     if (matches.isEmpty()) {

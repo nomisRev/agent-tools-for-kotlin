@@ -24,14 +24,12 @@ def run(command):
 def gradle_artifacts(args, native):
     configuration = args.configuration or args.platform + "CompileKlibraries"
     module = args.module.strip(":").replace("/", ":")
-    task = (":" + module if module != "." and module else "") + ":tackResolveKlib"
+    task = (":" + module if module != "." and module else "") + ":tackKlibSearch"
     output = run(["./gradlew" if (ROOT / "gradlew").is_file() else "gradle",
                   "--console=plain", "--no-configuration-cache", "-q", "--init-script",
-                  TACK_HOME / "libexec/gradle-inspection/klib.init.gradle", task,
-                  f"-PtackKlibConfiguration={configuration}", f"-PtackKlibTarget={native}",
-                  f"-PtackKlibDependency={args.library}"])
-    artifacts = [json.loads(line[len("TACK_KLIB "):]) for line in output.splitlines()
-                 if line.startswith("TACK_KLIB ")]
+                  TACK_HOME / "libexec/gradle-inspection/klib-search.init.gradle.kts", task, "--resolve-only",
+                  "--dependency", args.library, "--target", args.platform, "--configuration", configuration])
+    artifacts = [json.loads(line[len("KLIB "):]) for line in output.splitlines() if line.startswith("KLIB ")]
     return f"Gradle module={args.module} configuration={configuration} platform={args.platform}", artifacts
 
 

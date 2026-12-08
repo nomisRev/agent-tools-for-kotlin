@@ -1,0 +1,84 @@
+#!/bin/sh
+# The plugin's own tasks, and tack in a project that applies the plugin. GRADLE selects an installed
+# Gradle distribution; offline it must be the version of gradle-plugin's wrapper, whose build
+# plugins are then in Gradle's cache.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+"$root/gradle-plugin/generate-init-scripts" --check
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+export PATH="$root/bin:$PATH" TACK_ROOT="$work"
+mkdir -p nested/core nested/other gradle repo/sample/library/1 classes
+cat > settings.gradle <<EOF2
+pluginManagement { includeBuild '$root/gradle-plugin' }
+rootProject.name = 'fixture'
+include ':nested:core', ':nested:other'
+EOF2
+printf "[libraries]\nsample-lib = { module = 'sample:library', version = '1' }\n" > gradle/libs.versions.toml
+cat > nested/core/build.gradle <<'EOF2'
+plugins { id 'java'; id 'io.github.nomisrev.dev-tools' }
+repositories { maven { url = rootProject.file('repo') } }
+dependencies { implementation libs.sample.lib }
+EOF2
+printf "plugins { id 'java'; id 'io.github.nomisrev.dev-tools' }\n" > nested/other/build.gradle
+cat > Library.java <<'EOF2'
+package sample;
+public class Library { public int value() { return 7; } }
+EOF2
+javac -d classes Library.java
+jar cf repo/sample/library/1/library-1.jar -C classes .
+echo '<project><modelVersion>4.0.0</modelVersion><groupId>sample</groupId><artifactId>library</artifactId><version>1</version></project>' > repo/sample/library/1/library-1.pom
+cat > gradlew <<'EOF2'
+#!/bin/sh
+exec "${GRADLE:-gradle}" --offline "$@"
+EOF2
+chmod +x gradlew
+mkdir -p nested/core/build/test-results/test
+cat > nested/core/build/test-results/test/TEST-check.xml <<'EOF2'
+<testsuite><testcase classname="sample.Check" name="example"><failure message="boom">frame one
+frame two</failure></testcase></testsuite>
+EOF2
+cases=0
+check() {
+  expected=$1; shift
+  "$@" > output 2>&1 || { cat output; exit 1; }
+  grep -F -- "$expected" output >/dev/null || { cat output; exit 1; }
+  cases=$((cases + 1))
+}
+reject() {
+  expected=$1; shift
+  if "$@" > output 2>&1; then cat output; exit 1; fi
+  grep -F -- "$expected" output >/dev/null || { cat output; exit 1; }
+  cases=$((cases + 1))
+}
+skills=$root/gradle-plugin/skills
+
+# --- the plugin's tasks
+check sample.Library ./gradlew -q :nested:core:jarSearch --dependency sample-lib --kind type --query Library
+grep -F 'Origin: project configuration :nested:core:compileClasspath' output >/dev/null
+check bipush ./gradlew -q :nested:core:jarSearch --dependency sample:library --kind bytecode --query sample.Library
+reject 'No matches found' ./gradlew -q :nested:core:jarSearch --dependency sample-lib --kind type --query Missing
+check 'frame two' ./gradlew -q :nested:core:inspectTest --name CHECK --module nested/core --lines 0
+check 'frame one' ./gradlew -q :nested:core:inspectTest --name example --module :nested:core --lines 1
+reject 'No failing test in module "other"' ./gradlew -q :nested:core:inspectTest --module other
+reject "Configuration 'iosArm64CompileKlibraries' was not found" ./gradlew -q :nested:core:klibSearch --dependency sample:library --target iosArm64
+check 'klibSearch' ./gradlew -q :nested:core:tasks --group help
+# With the configuration cache on, the tasks that resolve at execution time opt out instead of failing.
+check sample.Library ./gradlew -q --configuration-cache :nested:core:jarSearch --dependency sample-lib --kind type --query Library
+
+# --- tack beside the plugin: its own tasks, the same answers
+check sample.Library tack dep jar sample-lib -m nested/core --kind type --query Library
+grep -F 'Origin: project configuration :nested:core:compileClasspath' output >/dev/null
+check 'frame two' tack test --inspect --name CHECK --module core --lines 0
+reject 'No failing test matching' tack test --inspect --name missing
+
+# --- the standalone init scripts stand back when the plugin is applied, and work without it
+check sample.Library ./gradlew --init-script "$skills/jar-search/jar-search.init.gradle.kts" -q :nested:core:jarSearch --dependency sample-lib --kind type --query Library
+check 'frame two' ./gradlew --init-script "$skills/inspect-test/inspect-test.init.gradle.kts" -q :nested:core:inspectTest --name CHECK --lines 0
+sed -i.bak "s/; id 'io.github.nomisrev.dev-tools'//" nested/core/build.gradle nested/other/build.gradle
+reject "jarSearch' not found" ./gradlew -q :nested:core:jarSearch --dependency sample-lib
+check sample.Library ./gradlew --init-script "$skills/jar-search/jar-search.init.gradle.kts" -q :nested:core:jarSearch --dependency sample-lib --kind type --query Library
+check 'frame two' ./gradlew --init-script "$skills/inspect-test/inspect-test.init.gradle.kts" -q inspectTest --name CHECK --lines 0
+check sample.Library tack dep jar sample-lib -m nested/core --kind type --query Library
+echo "=== GRADLE PLUGIN: $cases cases passed"

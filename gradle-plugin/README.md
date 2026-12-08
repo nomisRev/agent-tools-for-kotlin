@@ -1,11 +1,17 @@
-# Agent Tools For Kotlin
+# Agent Tools Gradle Plugin
 
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.nomisrev/dev-tools-gradle-plugin?label=Maven%20Central)](https://central.sonatype.com/artifact/io.github.nomisrev/dev-tools-gradle-plugin)
 
-This repository aims to make coding agents more efficient with Kotlin/Gradle by fixing two common issues:
+This plugin makes coding agents more efficient with Kotlin/Gradle by fixing three common issues:
 
  - Searching dependency jars and their available types, functions, members, and bytecode, without manually locating Gradle cache entries. See [JarSearchTask](src/main/kotlin/jarsearch/JarSearchTask.kt).
+ - Finding the Kotlin/Native library a target really resolves, and reading its info and ABI. See [KlibSearchTask](src/main/kotlin/klib/KlibSearchTask.kt).
  - Inspecting tests results. See [InspectTestTask](src/main/kotlin/testreport/InspectTestTask.kt)
+
+[`tack`](../README.md) offers the same three through `tack dep jar`, `tack dep klib` and
+`tack test --inspect`, with or without this plugin applied: its init scripts are generated from
+these sources by [`generate-init-scripts`](generate-init-scripts). The standalone init scripts
+under [`skills/`](skills) are generated the same way, for a project that applies nothing.
 
 It also tries to make working with Gradle more token efficient and thus works great with Gradle's `quiet` mode.
 The AGENTS.md below nudges the LLM/Agent to always specify `-q` flag to avoid Gradle's verbose output,
@@ -15,13 +21,13 @@ this way the agent can almost always easily read the entire Gradle output even w
 
 The plugin is published to Maven Central under the `io.github.nomisrev` group as the
 `io.github.nomisrev.dev-tools` Gradle plugin. Apply it to any Gradle module you want the
-`jarSearch` and `inspectTest` tasks in.
+`jarSearch`, `klibSearch` and `inspectTest` tasks in.
 
 ### Using the `plugins {}` block (Kotlin DSL)
 
 ```kotlin
 plugins {
-  id("io.github.nomisrev.dev-tools") version "0.0.1"
+  id("io.github.nomisrev.dev-tools") version "0.1.0"
 }
 ```
 
@@ -29,7 +35,7 @@ plugins {
 
 ```toml
 [plugins]
-dev-tools = { id = "io.github.nomisrev.dev-tools", version = "0.0.1" }
+dev-tools = { id = "io.github.nomisrev.dev-tools", version = "0.1.0" }
 ```
 
 ```kotlin
@@ -71,7 +77,7 @@ FAILURE: Build failed with an exception.
 
 * What went wrong:
 Execution failed for task ':test'.
-> There were failing tests. See the report at: file:///Users/simonvergauwen/Developer/ktor-arrow-example/build/reports/tests/test/index.html
+> There were failing tests. See the report at: file:///path/to/project/build/reports/tests/test/index.html
 
 * Try:
 > Run with --scan to get full insights from a Build Scan (powered by Develocity).
@@ -133,6 +139,27 @@ One of:
   --query "org.apache.kafka.clients.admin.FeatureUpdate,org.apache.kafka.clients.admin.FeatureMetadata"
 ```
 
+Every answer starts with an `Origin:` line: the explicit file, the project configuration, or a
+detached resolution when the configuration holds no matching jar. A search without a match fails.
+
+### Inspecting a Kotlin/Native library
+
+Use the `klibSearch` task to find the library a native target resolves for a coordinate.
+It prints the library info, or with `--query` the ABI declaration lines that contain the text.
+The `klib` tool is `$KLIB`, else `klib` on the `PATH`, else `$KONAN_HOME/bin/klib`.
+
+```bash
+./gradlew -q :shared:klibSearch --dependency org.jetbrains.kotlinx:kotlinx-coroutines-core \
+  --target iosSimulatorArm64 --query 'kotlinx.coroutines/delay('
+```
+
+- `--dependency <group:artifact>` (required) — the version is the one the target resolves
+- `--target <name>` (required) — the target as the build names it, e.g. `iosSimulatorArm64`
+- `--configuration <name>` — resolvable configuration (default `<target>CompileKlibraries`)
+- `--query <text>` — print the ABI lines containing this text; omit for the library info
+- `--limit <n>` — max ABI lines (default `20`, `0` for all)
+- `--resolve-only` — print one `KLIB <json>` line per library and do not run the tool
+
 ### Inspecting failing tests
 
 Use the `inspectTest` Gradle task to read failing tests straight from Gradle's
@@ -148,7 +175,7 @@ Run it with `-q` to keep output clean:
 
 ### Options
 - `--name <text>` — case-insensitive substring matched against the test name and full name. Omit to list every failing test.
-- `--module <name>` — only match failures from this Gradle module
+- `--module <name>` — only match failures from this Gradle module: its path (`:app:core`, `app/core`) or its name
 - `--lines <n>` — max stack-trace lines per failure; `0` shows the full trace (default `10`)
 
 ### Examples

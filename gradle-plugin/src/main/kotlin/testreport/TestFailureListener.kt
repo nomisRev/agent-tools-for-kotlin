@@ -17,9 +17,9 @@ import org.gradle.kotlin.dsl.withType
  * Follow up with `./gradlew inspectTest --name "<test name>"` to see the stack trace.
  */
 internal object TestFailureListener {
-  /** Wires every `Test` task in the whole build, not just [project], so it also covers subprojects. */
+  /** Wires the `Test` tasks of [project] only: a build that applies the plugin to several projects reports each task once. */
   fun applyTo(project: Project) {
-    project.rootProject.allprojects { tasks.withType<Test>().configureEach { registerOn(this) } }
+    project.tasks.withType<Test>().configureEach { registerOn(this) }
   }
 
   private fun registerOn(task: Test) {

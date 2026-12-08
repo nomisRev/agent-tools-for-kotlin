@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - 'gradle-plugin/**'
+      - 'libexec/gradle-inspection/**'
       - '.github/workflows/build.yaml'
     branches:
       - main
   push:
     paths:
       - 'gradle-plugin/**'
+      - 'libexec/gradle-inspection/**'
       - '.github/workflows/build.yaml'
     branches:
       - main
@@ -33,6 +35,8 @@ jobs:
           java-version: 17
 
       - uses: gradle/actions/setup-gradle@v4
+
+      - run: ./generate-init-scripts --check
 
       - run: ./gradlew build --full-stacktrace
 

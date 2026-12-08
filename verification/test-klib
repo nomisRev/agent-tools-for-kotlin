@@ -83,6 +83,16 @@ export VERSION=2
 expect 'doubleValue(kotlin/Int)' tack dep klib fixture:library -m consumer -p iosSimulatorArm64 --query doubleValue
 grep -F 'configuration=iosSimulatorArm64CompileKlibraries' result >/dev/null
 grep -F 'fixture:library:2' result >/dev/null
+# The plugin's task answers the same question in a project that applies it; tack keeps working beside it.
+printf "pluginManagement { includeBuild '%s/gradle-plugin' }\nrootProject.name = 'fixture'\ninclude ':consumer'\n" "$root" > settings.gradle
+printf "plugins { id 'io.github.nomisrev.dev-tools' }\n" | cat - consumer/build.gradle > build.gradle.new && mv build.gradle.new consumer/build.gradle
+expect 'doubleValue(kotlin/Int)' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64 --query doubleValue
+grep -F '=== KLIB: fixture:library:2' result >/dev/null
+expect 'native_targets=ios_simulator_arm64' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64
+expect '1 more' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64 --query doubleValue --limit 1
+reject 'No ABI declaration line matched' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosSimulatorArm64 --query unknownMember
+reject 'not ios_arm64' ./gradlew -q :consumer:klibSearch --dependency fixture:library --target iosArm64 --configuration iosSimulatorArm64CompileKlibraries
+expect 'doubleValue(kotlin/Int)' tack dep klib fixture:library -m consumer -p iosSimulatorArm64 --query doubleValue
 cat >project.yaml <<'EOF'
 modules:
   - consumer

@@ -28,11 +28,16 @@ libexec/skills           links or copies what a project's tack.toml selects into
 agents/claude, codex     the implementer and reviewer roles
 templates/               what `tack init` writes once
 verification/            tool tests, skill checks and the probe module that compiles skill assets
+gradle-plugin/           the Gradle plugin io.github.nomisrev.dev-tools, and the generator of libexec/gradle-inspection
 ```
 
 `build` and `test` have two backends, chosen by what the project root holds: the Kotlin Toolchain
 (`project.yaml`, in `libexec/build` and `libexec/test`) and Gradle (`settings.gradle(.kts)`, in
 `libexec/gradle`). Both print the same outcome lines. Gradle supports `tack dep jar` and `tack test --inspect`.
+
+The Gradle tasks behind `dep jar`, `dep klib` and `test --inspect` are written once, in
+`gradle-plugin/src`. The init scripts in `libexec/gradle-inspection` are generated from them: edit
+the sources, then run `gradle-plugin/generate-init-scripts`. tack never needs the plugin applied.
 
 ## After a change
 
@@ -43,6 +48,7 @@ verification/test-tools              tack dep, tack ij, tack ui, tack stack log
 verification/test-ide                IDE launch accounting and scoped search candidates
 verification/test-gradle-inspection  offline binary and XML checks (installed Gradle and JDK)
 verification/test-gradle             tack build and tack test in a Gradle project
+verification/test-gradle-plugin      the plugin's tasks, and tack beside the plugin (installed Gradle and JDK)
 verification/test-stack              tack stack
 verification/test-formatter          tack fmt
 verification/test-workflow           tack workflow

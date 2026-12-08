@@ -42,7 +42,7 @@ gradlePlugin {
       id = "io.github.nomisrev.dev-tools"
       implementationClass = "devtools.DevToolsPlugin"
       displayName = "Agent Tools for Kotlin"
-      description = "Adds jarSearch and inspectTest developer utility tasks."
+      description = "Adds jarSearch, klibSearch and inspectTest developer utility tasks."
       tags.set(listOf("kotlin", "gradle", "agent", "testing", "dependencies", "AI"))
     }
   }
